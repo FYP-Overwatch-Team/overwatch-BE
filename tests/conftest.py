@@ -7,7 +7,7 @@ from mongomock.collection import BulkOperationBuilder, Collection
 from pymongo.errors import DuplicateKeyError
 from mongomock_motor import AsyncMongoMockClient
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db import mongo
 from app.realtime.hub import get_hub, use_hub
 from app.main import create_app
@@ -38,6 +38,8 @@ def github_app_key(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def test_env(monkeypatch, github_app_key):
+    # a developer's .env (https localhost, other timings) must not change results; CI has none
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-0123456789abcdef0123456789abcdef")
     monkeypatch.setenv("FERNET_KEY", Fernet.generate_key().decode())
