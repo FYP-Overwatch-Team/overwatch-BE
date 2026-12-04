@@ -58,13 +58,13 @@ async def shortlist(
     history = await _co_changed(repo_full_name, path)
     for other, (count, last) in history.items():
         found(other).co_changes, found(other).co_changed_last = count, last
-    similar = await _similar(repo_full_name, path)
-    for other, score in similar.items():
+    alike = await similar(repo_full_name, path)
+    for other, score in alike.items():
         found(other).similarity = score
 
     if existing is None:
         existing = await current_files(repo_full_name)
-    picked = take_in_turn([list(code), list(history), list(similar)], keep=existing - {path}, size=size)
+    picked = take_in_turn([list(code), list(history), list(alike)], keep=existing - {path}, size=size)
     return [candidates[other] for other in picked]
 
 
@@ -102,7 +102,7 @@ async def _co_changed(repo_full_name: str, path: str) -> dict[str, tuple[int, da
     return dict(sorted(found.items(), key=lambda item: -item[1][0])[:PER_SOURCE])
 
 
-async def _similar(repo_full_name: str, path: str) -> dict[str, float]:
+async def similar(repo_full_name: str, path: str) -> dict[str, float]:
     """Files whose code reads most like `path`'s, by the vectors kept for code search; empty when there are none."""
     if not code_embeddings.enabled():
         return {}

@@ -29,27 +29,31 @@ class Ranked:
 
 def rank(candidates: list[Candidate], *, changes: int, limit: int) -> list[Ranked]:
     """The `limit` files most likely to change with a file that itself changed in `changes` counted commits."""
-    def share(candidate: Candidate) -> float:
-        return min(candidate.co_changes / changes, 1.0) if changes else 0.0
-
     ordered = sorted(candidates, key=lambda candidate: (
-        -share(candidate),
+        -together_share(candidate, changes),
         -_CODE_TIER.get(candidate.code_steps, 0),
         -(candidate.similarity or 0.0),
         candidate.path,
     ))
-    return [Ranked(candidate, share(candidate), _reasons(candidate, changes)) for candidate in ordered[:limit]]
+    return [Ranked(candidate, together_share(candidate, changes), reasons(candidate, changes))
+            for candidate in ordered[:limit]]
 
 
-def _reasons(candidate: Candidate, changes: int) -> tuple[str, ...]:
-    reasons = []
+def together_share(candidate: Candidate, changes: int) -> float:
+    """The share of the changed file's `changes` commits that changed `candidate` too."""
+    return min(candidate.co_changes / changes, 1.0) if changes else 0.0
+
+
+def reasons(candidate: Candidate, changes: int) -> tuple[str, ...]:
+    """What's known about a candidate, in words; the same whichever ranking put it there."""
+    said = []
     if candidate.co_changes:
-        reasons.append(f"Changed with it in {candidate.co_changes} of its {changes} commits")
+        said.append(f"Changed with it in {candidate.co_changes} of its {changes} commits")
     if candidate.code_steps == 1:
         links = "link" if candidate.code_ties == 1 else "links"
-        reasons.append(f"Tied to it in code ({candidate.code_ties} {links})")
+        said.append(f"Tied to it in code ({candidate.code_ties} {links})")
     elif candidate.code_steps == 2:
-        reasons.append("Tied to it in code through another file")
+        said.append("Tied to it in code through another file")
     if candidate.similarity is not None:
-        reasons.append(f"Its code reads alike ({candidate.similarity:.2f})")
-    return tuple(reasons)
+        said.append(f"Its code reads alike ({candidate.similarity:.2f})")
+    return tuple(said)

@@ -86,6 +86,14 @@ class BlastRadiusMethod(StrEnum):
     """How a blast radius was ordered: a plain rule, or (once a repo has enough history) a model trained on it."""
 
     RULES = "rules"
+    MODEL = "model"
+
+
+class RankingModelStatus(StrEnum):
+    """A repo's trained ranking model: used, or kept on record but not used because the rules did as well."""
+
+    ACTIVE = "active"
+    REJECTED = "rejected"
 
 
 class StatusCategory(StrEnum):

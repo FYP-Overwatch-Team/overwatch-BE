@@ -17,8 +17,9 @@ from tree_sitter_language_pack import prefetch; \
 from app.knowledge_graph.extract.languages import spec_for, SUPPORTED_LANGUAGES; \
 prefetch([spec_for(language).grammar for language in SUPPORTED_LANGUAGES])"
 
-# git is required to check out repositories for indexing.
-RUN apt-get update && apt-get install -y --no-install-recommends git \
+# git is required to check out repositories for indexing; libgomp1 is the OpenMP runtime LightGBM
+# (blast radius ranking) runs on.
+RUN apt-get update && apt-get install -y --no-install-recommends git libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 EXPOSE 8000

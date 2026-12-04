@@ -16,7 +16,7 @@ from datetime import timedelta
 import structlog
 from pymongo.errors import DuplicateKeyError
 
-from app.blast_radius import service as blast_radius
+from app.blast_radius import model as ranking_model, service as blast_radius
 from app.connectors import doc_sync, registry, repository as connectors, sync
 from app.core.config import get_settings
 from app.core.constants import ConnectorCategory, JobStatus
@@ -134,6 +134,20 @@ async def _count_co_changes(repo_full_name: str, token: str) -> None:
         await blast_radius.delete_repo(repo_full_name)
         return
     logger.info("co_changes_counted", repo=repo_full_name, **outcome)
+    await _train_ranking_model(repo_full_name)
+
+
+async def _train_ranking_model(repo_full_name: str) -> None:
+    """Train the repo's blast-radius ranking model when it's due; failing leaves the repo on the plain rules."""
+    try:
+        outcome = await ranking_model.train_if_due(repo_full_name)
+    except Exception:
+        logger.exception("ranking_model_failed", repo=repo_full_name)
+        return
+    if await repository.find_any(repo_full_name) is None:
+        await blast_radius.delete_repo(repo_full_name)
+        return
+    logger.info("ranking_model", repo=repo_full_name, **outcome)
 
 
 async def _claim(repo_full_name: str) -> bool:

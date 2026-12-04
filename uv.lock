@@ -641,6 +641,7 @@ dependencies = [
     { name = "email-validator" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "lightgbm" },
     { name = "mcp" },
     { name = "motor" },
     { name = "neo4j" },
@@ -656,7 +657,6 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "httpx" },
-    { name = "lightgbm" },
     { name = "mongomock-motor" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -671,6 +671,7 @@ requires-dist = [
     { name = "email-validator", specifier = ">=2.3.0" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.28" },
+    { name = "lightgbm", specifier = ">=4.7.0" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "motor", specifier = ">=3.7.1" },
     { name = "neo4j", specifier = ">=6.2.0" },
@@ -686,7 +687,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "httpx", specifier = ">=0.28" },
-    { name = "lightgbm", specifier = ">=4.7.0" },
     { name = "mongomock-motor", specifier = ">=0.0.36" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-asyncio", specifier = ">=0.25" },

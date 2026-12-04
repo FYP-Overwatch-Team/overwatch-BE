@@ -53,21 +53,42 @@ def replay(
     max_files: int,
     warmup: int = 0,
 ) -> Replayed:
-    """Questions from `commits` (given newest first, as `git log` lists them), asked once `warmup` commits are counted.
+    """Every question from `commits` (given newest first, as `git log` lists them), held in a list.
+
+    For an eval of a modest repo; training on a large one streams `questions` instead.
+    """
+    ordered = oldest_first(commits)
+    return Replayed(
+        list(questions(ordered, code_map=code_map, similar=similar, max_files=max_files, warmup=warmup)),
+        len(ordered),
+    )
+
+
+def oldest_first(commits: list[Commit]) -> list[tuple[Commit, list[str]]]:
+    """`commits` (newest first) turned oldest first, each with its paths under their current names."""
+    return list(under_current_names(commits))[::-1]
+
+
+def questions(
+    ordered: list[tuple[Commit, list[str]]],
+    *,
+    code_map: Mapping[str, Mapping[str, tuple[int, int]]],
+    similar: Mapping[str, Mapping[str, float]],
+    max_files: int,
+    warmup: int = 0,
+) -> Iterator[Question]:
+    """The questions asked along `ordered` (from `oldest_first`), one at a time, once `warmup` commits are counted.
 
     `code_map[path]` is `{other: (steps, ties)}` and `similar[path]` is `{other: score}`,
     as the shortlist's own lookups give them.
     """
-    ordered = list(under_current_names(commits))[::-1]  # oldest first, every path under its current name
     counts = _Counts()
-    questions: list[Question] = []
     for index, (commit, paths) in enumerate(ordered):
         if len(paths) > max_files:
             continue
         if index >= warmup and len(paths) >= 2:
-            questions.extend(_ask(index, commit, paths, counts, code_map, similar))
+            yield from _ask(index, commit, paths, counts, code_map, similar)
         counts.add(commit, paths)
-    return Replayed(questions, len(ordered))
 
 
 class _Counts:

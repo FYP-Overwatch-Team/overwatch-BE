@@ -19,6 +19,7 @@ from app.blast_radius import history, repository
 from app.core.config import get_settings
 from app.core.constants import CoChangeStatus
 from app.core.repo_identity import checkout_dir
+from app.db import mongo
 from app.github import checkout
 from app.integrations import git_cli
 
@@ -78,8 +79,9 @@ async def current_files(repo_full_name: str) -> set[str] | None:
 
 
 async def delete_repo(repo_full_name: str) -> None:
-    """Forget a disconnected repo's counts and history copy."""
+    """Forget a disconnected repo's counts, ranking model and history copy."""
     await repository.clear(repo_full_name)
+    await mongo.ranking_models().delete_one({"_id": repo_full_name})
     await checkout.remove_dir(history_dir(repo_full_name))
 
 

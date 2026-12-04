@@ -6,8 +6,8 @@ one, how many were in the top 10 suggested. Everything runs in memory: no databa
 network and no model calls, and nothing is written. Code likeness is left out, since it
 would need the embedding API.
 
-With LightGBM installed (a dev dependency, never in the production image) it also trains
-a ranking model on the older questions and scores it the same way, next to the rules.
+Where LightGBM loads (Linux; macOS needs libomp) it also trains a ranking model exactly as
+production does (`app/blast_radius/model.fit`) and says whether that repo would use it.
 
     uv run python scripts/eval_blast_radius.py .                 # this repository
     uv run python scripts/eval_blast_radius.py ../other-repo --test-share 0.3
@@ -23,8 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.blast_radius import evaluation, history, shortlist  # noqa: E402
-from app.blast_radius.replay import replay  # noqa: E402
+from app.blast_radius import evaluation, history, model, shortlist  # noqa: E402
+from app.blast_radius import replay  # noqa: E402
 from app.db.knowledge_graph_store import InMemoryKnowledgeGraphStore, use_knowledge_graph_store  # noqa: E402
 from app.knowledge_graph.pipeline import IndexingPipeline  # noqa: E402
 from app.services.facts_repository import InMemoryFactsStore  # noqa: E402
@@ -44,7 +44,7 @@ async def main(args) -> None:
     paths = {path for commit in commits for path in commit.paths}
     code_map = {path: await shortlist.code_map(REPO, path) for path in sorted(paths)}
 
-    replayed = replay(commits, code_map=code_map, similar={}, max_files=args.max_files, warmup=args.warmup)
+    replayed = replay.replay(commits, code_map=code_map, similar={}, max_files=args.max_files, warmup=args.warmup)
     train, test = evaluation.split_by_time(replayed.questions, test_share=args.test_share)
     test_commits = len({question.commit_index for question in test})
     print(f"{root.name}: {replayed.commits} commits replayed, {len(replayed.questions)} questions; "
@@ -54,45 +54,26 @@ async def main(args) -> None:
     print(f"  co-changed files the shortlist held: {in_shortlist:.0%}")
     for name, order in evaluation.BASELINES.items():
         print(f"  {name:14s} recall@{evaluation.TOP}: {evaluation.recall_at(test, order):.1%}")
-    model_order = _trained_order(train, seed=args.seed)
-    if model_order is not None:
-        print(f"  {'lightgbm':14s} recall@{evaluation.TOP}: {evaluation.recall_at(test, model_order):.1%}")
+    if not model.available():
+        print("  lightgbm       skipped: it can't load here (needs the OpenMP runtime)")
+    else:
+        _train_as_production(commits, code_map, max_files=args.max_files, test_share=args.test_share, seed=args.seed)
     print(f"  ({time.perf_counter() - started:.1f}s)")
 
 
-def _trained_order(train, *, seed: int):
-    """A LightGBM ranker trained on `train` (each question one group), as an ordering; None without LightGBM."""
-    try:
-        import lightgbm
-        import numpy
-    except (ImportError, OSError) as exc:  # OSError: the OpenMP runtime it links against is missing
-        print(f"  lightgbm       skipped ({type(exc).__name__}: {str(exc).splitlines()[0][:80]})")
-        return None
-
-    groups = [q for q in train if q.candidates]
-    # the native API: the scikit-learn wrapper would need scikit-learn too
-    dataset = lightgbm.Dataset(
-        numpy.array([row for q in groups for row in q.facts], dtype=float),
-        label=numpy.array([int(label) for q in groups for label in q.labels]),
-        group=[len(q.candidates) for q in groups],
-    )
-    model = lightgbm.train(
-        {
-            "objective": "lambdarank", "metric": "ndcg", "learning_rate": 0.05, "num_leaves": 15,
-            "min_data_in_leaf": 10, "bagging_fraction": 0.8, "bagging_freq": 1, "feature_fraction": 0.8,
-            "seed": seed, "deterministic": True, "num_threads": 1, "verbosity": -1,
-        },
-        dataset,
-        num_boost_round=200,
-    )
-
-    def order(question):
-        if not question.candidates:
-            return []
-        scores = model.predict(numpy.array(question.facts, dtype=float))
-        return sorted(range(len(scores)), key=lambda index: -scores[index])
-
-    return order
+def _train_as_production(commits, code_map, *, max_files: int, test_share: float, seed: int) -> None:
+    """Train and test as `model.train` does: questions from the newest `MAX_QUESTION_COMMITS` commits only."""
+    fitted = model.fit(replay.oldest_first(commits), code_map, max_files=max_files, test_share=test_share,
+                       params={**model.PARAMS, "seed": seed})
+    if fitted is None:
+        print("  lightgbm       too few questions to train and test")
+        return
+    best_rule = max(fitted.recall[name] for name in evaluation.BASELINES)
+    used = fitted.recall["model"] >= best_rule + model.MIN_GAIN
+    print(f"  as production ({fitted.test_questions} test questions, {fitted.train_rows} training rows):")
+    for name, value in fitted.recall.items():
+        print(f"    {name:14s} recall@{evaluation.TOP}: {value:.1%}")
+    print(f"    -> this repo would be ranked by {'the model' if used else 'the rules'}")
 
 
 def _git(root: Path, *args: str) -> str:

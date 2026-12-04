@@ -258,6 +258,11 @@ def co_change_state():
     return get_db()["co_change_state"]
 
 
+def ranking_models():
+    """Per repo, the blast-radius ranking model trained on its history (LightGBM, as text) and how it tested."""
+    return get_db()["ranking_models"]
+
+
 def mcp_grants():
     """An AI tool a member connected over MCP: who, which one workspace, what it may do, and when it was last used."""
     return get_db()["mcp_grants"]
