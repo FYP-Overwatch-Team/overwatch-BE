@@ -70,10 +70,18 @@ class McpHostOnly:
         await self.app(scope, receive, send)
 
 
+#: added to the instructions where the blast_radius tool is offered
+BLAST_RADIUS_INSTRUCTIONS = """\
+- Before changing a file in a connected repository, call blast_radius with its path, and check the files it \
+lists: they usually change with it.
+"""
+
+
 def build() -> MCPServer:
     settings = get_settings()
+    instructions = INSTRUCTIONS + (BLAST_RADIUS_INSTRUCTIONS if settings.blast_radius_enabled else "")
     server = MCPServer(
-        "Bearings", instructions=INSTRUCTIONS, token_verifier=GrantVerifier(),
+        "Bearings", instructions=instructions, token_verifier=GrantVerifier(),
         auth=AuthSettings(
             issuer_url=settings.mcp_url.removesuffix("/mcp"), resource_server_url=settings.mcp_url,
             # the consent page decides whether a tool may also record, whatever it asked for

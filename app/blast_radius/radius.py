@@ -18,6 +18,9 @@ from app.db import mongo
 
 logger = structlog.get_logger("app.blast_radius")
 
+#: the most files one blast radius lists
+MAX_FILES = 50
+
 
 async def blast_radius(repo: dict, path: str, *, limit: int) -> dict:
     """The `limit` files most likely to change when `path` does in this connected repo."""
