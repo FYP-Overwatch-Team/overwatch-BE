@@ -651,3 +651,87 @@ async def test_nodes_stored_before_keyword_search_are_backfilled_once():
 
 async def test_an_in_memory_store_has_nothing_to_backfill():
     assert await InMemoryKnowledgeGraphStore().backfill_search_properties() == 0
+
+
+def symbol_node(repo: str, path: str, name: str) -> GraphNode:
+    return GraphNode(
+        id=f"{repo}:{path}#{name}", label=NodeLabel.SYMBOL,
+        properties={"name": name, "kind": "function", "file_path": path},
+    )
+
+
+def route_node(repo: str, method: str, path: str, served_by: str) -> GraphNode:
+    return GraphNode(
+        id=f"{repo}:route:{method} {path}", label=NodeLabel.ROUTE,
+        properties={"name": f"{method} {path}", "method": method, "path": path, "file_path": served_by},
+    )
+
+
+def tied_files_delta(repo: str = REPO) -> GraphDelta:
+    """api.py imports service.py twice over and calls into db.py; web.ts requests a route api.py serves."""
+    def sym(path: str, name: str) -> str:
+        return f"{repo}:{path}#{name}"
+
+    def edge(source: str, target: str, kind: EdgeType) -> GraphEdge:
+        return GraphEdge(source, target, kind)
+
+    route = route_node(repo, "GET", "/items", served_by="api.py")
+    return GraphDelta(
+        repo_full_name=repo,
+        version="sha-1",
+        upserted_nodes=(
+            *(file_node(repo, path) for path in ("api.py", "service.py", "db.py", "web.ts", "lonely.py", "util.py")),
+            symbol_node(repo, "api.py", "Items"), symbol_node(repo, "api.py", "Items.get"),
+            symbol_node(repo, "api.py", "list_items"),
+            symbol_node(repo, "service.py", "fetch"), symbol_node(repo, "db.py", "query"),
+            symbol_node(repo, "web.ts", "loadItems"), route,
+        ),
+        upserted_edges=(
+            edge(f"{repo}:api.py", sym("api.py", "Items"), EdgeType.DEFINES),
+            edge(sym("api.py", "Items"), sym("api.py", "Items.get"), EdgeType.HAS_MEMBER),
+            edge(f"{repo}:api.py", sym("api.py", "list_items"), EdgeType.DEFINES),
+            edge(f"{repo}:service.py", sym("service.py", "fetch"), EdgeType.DEFINES),
+            edge(f"{repo}:db.py", sym("db.py", "query"), EdgeType.DEFINES),
+            edge(f"{repo}:web.ts", sym("web.ts", "loadItems"), EdgeType.DEFINES),
+            edge(f"{repo}:api.py", f"{repo}:service.py", EdgeType.IMPORTS),
+            edge(sym("api.py", "list_items"), sym("service.py", "fetch"), EdgeType.CALLS),
+            edge(sym("api.py", "Items.get"), sym("db.py", "query"), EdgeType.CALLS),  # a method, two levels down
+            edge(sym("api.py", "list_items"), sym("api.py", "Items.get"), EdgeType.CALLS),  # inside its own file
+            edge(f"{repo}:service.py", f"{repo}:util.py", EdgeType.IMPORTS),  # two steps away from api.py
+            edge(sym("api.py", "list_items"), route.id, EdgeType.HANDLES),
+            edge(sym("web.ts", "loadItems"), route.id, EdgeType.REQUESTS),
+        ),
+    )
+
+
+async def test_linked_files_are_tied_by_imports_calls_and_routes(store):
+    await store.apply(tied_files_delta())
+
+    assert await store.linked_files(REPO, ["api.py"]) == {"service.py": 2, "db.py": 1, "web.ts": 1}
+
+
+async def test_a_file_that_requests_a_route_is_tied_to_the_file_serving_it(store):
+    await store.apply(tied_files_delta())
+
+    assert await store.linked_files(REPO, ["web.ts"]) == {"api.py": 1}
+
+
+async def test_linked_files_from_several_files_leave_those_files_out(store):
+    await store.apply(tied_files_delta())
+
+    assert await store.linked_files(REPO, ["api.py", "service.py"]) == {"db.py": 1, "web.ts": 1, "util.py": 1}
+
+
+async def test_linked_files_are_strongest_first_and_bounded(store):
+    await store.apply(tied_files_delta())
+
+    assert list(await store.linked_files(REPO, ["api.py"], limit=1)) == ["service.py"]
+
+
+async def test_linked_files_stay_inside_the_repository(store):
+    await store.apply(tied_files_delta(NEAR_REPO))
+    await store.apply(starter_delta())
+
+    assert await store.linked_files(REPO, ["api.py"]) == {}
+    assert await store.linked_files(REPO, ["nowhere.py"]) == {}
+    assert await store.linked_files(REPO, []) == {}

@@ -227,6 +227,12 @@ async def is_ancestor(dest: Path, ancestor: str, descendant: str) -> bool:
     return True
 
 
+async def tracked_files(dest: Path, revision: str = "HEAD") -> list[str]:
+    """Every file path in `revision`'s tree; read from trees alone, so it works on a history copy."""
+    raw = await run(["ls-tree", "-r", "-z", "--name-only", revision], cwd=dest)
+    return [path for path in raw.split("\0") if path]
+
+
 async def history_log(dest: Path, revisions: str, *, max_commits: int) -> str:
     """Raw `git log` of which files each non-merge commit changed, newest first; parsed by `blast_radius.history`."""
     return await run(

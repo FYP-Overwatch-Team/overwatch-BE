@@ -192,3 +192,14 @@ async def test_a_broken_history_copy_is_cloned_again(source):
     # the fresh copy still has the commit counts reached, so only the new one is counted
     assert outcome["outcome"] == "caught_up"
     assert await pairs() == {("api.py", "service.py"): 2}
+
+
+async def test_current_files_lists_every_file_on_the_branch_code_or_not(source):
+    assert await blast_radius.current_files(REPO) is None  # no history copy yet
+    change(source, "api.py", "docs/guide.md")
+    (source / "api.py").unlink()
+    commit_all(source, "remove api.py")
+
+    await blast_radius.update(REPO, "token")
+
+    assert await blast_radius.current_files(REPO) == {"README.md", "docs/guide.md"}

@@ -116,6 +116,18 @@ async def nearest(
     return await _nearest({"workspace_id": workspace_id, "kind": {"$in": list(kinds)}, "model": embedder.model}, vector, limit)
 
 
+async def stored_code_vector(repo_full_name: str, ref_id: str) -> list[float] | None:
+    """The vector already kept for a piece of the repository's code, from the current model; None if there isn't one."""
+    embedder = get_embedder()
+    if embedder is None:
+        return None
+    doc = await mongo.embeddings().find_one(
+        {"repo": repo_full_name, "kind": EmbeddingKind.CODE, "ref_id": ref_id, "model": embedder.model},
+        {"vector": 1},
+    )
+    return decode(doc["vector"]) if doc else None
+
+
 async def nearest_code(repo_full_name: str, vector: list[float], limit: int) -> list[tuple[str, float]]:
     """The `(graph node id, score)` of the repository's code closest in meaning to `vector`, closest first."""
     embedder = get_embedder()

@@ -66,6 +66,17 @@ async def update(repo_full_name: str, token: str) -> dict:
             "skipped_large": skipped, "pairs_not_kept": dropped}
 
 
+async def current_files(repo_full_name: str) -> set[str] | None:
+    """Every file on the default branch as of the last count, code or not; None before there's a history copy."""
+    dest = history_dir(repo_full_name)
+    if not (dest / "HEAD").exists():
+        return None
+    try:
+        return set(await git_cli.tracked_files(dest))
+    except git_cli.GitCommandError:
+        return None
+
+
 async def delete_repo(repo_full_name: str) -> None:
     """Forget a disconnected repo's counts and history copy."""
     await repository.clear(repo_full_name)

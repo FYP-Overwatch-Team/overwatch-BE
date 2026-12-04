@@ -19,6 +19,7 @@ measurement showed the write — not parsing — is the slow stage.
 """
 
 import asyncio
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
@@ -26,7 +27,7 @@ import structlog
 from neo4j.exceptions import ClientError
 
 from app.db.neo4j_client import get_graph_store
-from app.knowledge_graph.build.ids import EXTERNAL_MODULE
+from app.knowledge_graph.build.ids import EXTERNAL_MODULE, file_id
 from app.knowledge_graph.build.model import (
     EdgeType,
     GraphDelta,
@@ -76,6 +77,13 @@ SUBTREE_LIMIT = 200
 SEARCH_LIMIT = 50
 #: Traversal depth is concatenated into the query, so it is allow-listed.
 ALLOWED_DEPTHS = (1, 2, 3)
+
+# what ties two files together for `linked_files`: references between their code, both ways
+FILE_TIE_TYPES = (
+    EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.RENDERS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS,
+)
+# how deep a file's own code sits: file → class → method → nested definition
+OWN_CODE_DEPTH = 3
 ALLOWED_DIRECTIONS = ("in", "out", "both")
 
 
@@ -494,6 +502,41 @@ class Neo4jKnowledgeGraphStore:
             "edges": sorted(edges.values(), key=lambda e: (e["source"], e["target"], e["type"])),
         }
 
+    async def linked_files(
+        self, repo_full_name: str, paths: Sequence[str], *, limit: int = 200,
+    ) -> dict[str, int]:
+        if not paths:
+            return {}
+        rows = await self._store.run(
+            f"""
+            UNWIND $ids AS file_id
+            MATCH (:{BASE_LABEL} {{id: file_id, repo: $repo}})
+                  -[:{EdgeType.DEFINES}|{EdgeType.HAS_MEMBER}*0..{OWN_CODE_DEPTH}]->(own:{BASE_LABEL})
+            WITH collect(DISTINCT own) AS owned
+            UNWIND owned AS own
+            CALL (own) {{
+                MATCH (own)-[r]-(other:{BASE_LABEL} {{repo: $repo}})
+                WHERE type(r) IN $tie_types
+                RETURN other
+                UNION ALL
+                MATCH (own)-[:{EdgeType.REQUESTS}]->(other:{BASE_LABEL}:{NodeLabel.ROUTE})
+                RETURN other
+                UNION ALL
+                MATCH (own)-[:{EdgeType.HANDLES}]->(:{BASE_LABEL}:{NodeLabel.ROUTE})
+                      <-[:{EdgeType.REQUESTS}]-(other:{BASE_LABEL} {{repo: $repo}})
+                RETURN other
+            }}
+            WITH CASE WHEN other:{NodeLabel.FILE} THEN other.path ELSE other.file_path END AS path
+            WHERE path IS NOT NULL AND NOT path IN $paths
+            RETURN path, count(*) AS ties
+            ORDER BY ties DESC, path
+            LIMIT $limit
+            """,
+            repo=repo_full_name, ids=[file_id(repo_full_name, path) for path in paths], paths=list(paths),
+            tie_types=[str(edge_type) for edge_type in FILE_TIE_TYPES], limit=min(limit, NEIGHBOUR_LIMIT),
+        )
+        return {row["path"]: row["ties"] for row in rows}
+
     async def existing_edges(
         self, repo_full_name: str, edges: Sequence[tuple[str, str, str]],
     ) -> set[tuple[str, str, str]]:
@@ -897,6 +940,45 @@ class InMemoryKnowledgeGraphStore:
             "properties": properties,
             "children": children,
         }
+
+    async def linked_files(
+        self, repo_full_name: str, paths: Sequence[str], *, limit: int = 200,
+    ) -> dict[str, int]:
+        owned: set[str] = set()
+        frontier = {file_id(repo_full_name, path) for path in paths} & self.nodes.keys()
+        for _ in range(OWN_CODE_DEPTH + 1):
+            owned |= frontier
+            frontier = {
+                edge["target"] for edge in self.edges.values()
+                if edge["source"] in frontier and edge["type"] in (EdgeType.DEFINES, EdgeType.HAS_MEMBER)
+            } - owned
+
+        reached: list[str] = []
+        for edge in self.edges.values():
+            source, target, kind = edge["source"], edge["target"], edge["type"]
+            if kind in FILE_TIE_TYPES:
+                if source in owned:
+                    reached.append(target)
+                if target in owned:
+                    reached.append(source)
+            elif kind == EdgeType.REQUESTS and source in owned:
+                reached.append(target)
+            elif kind == EdgeType.HANDLES and source in owned:
+                reached += [
+                    other["source"] for other in self.edges.values()
+                    if other["type"] == EdgeType.REQUESTS and other["target"] == target
+                ]
+
+        ties: Counter[str] = Counter()
+        for node_id in reached:
+            node = self.nodes.get(node_id)
+            if node is None or node.get("repo") != repo_full_name:
+                continue
+            path = node.get("path") if node["label"] == NodeLabel.FILE else node.get("file_path")
+            if path and path not in paths:
+                ties[path] += 1
+        ordered = sorted(ties.items(), key=lambda item: (-item[1], item[0]))
+        return dict(ordered[:min(limit, NEIGHBOUR_LIMIT)])
 
     async def existing_edges(
         self, repo_full_name: str, edges: Sequence[tuple[str, str, str]],

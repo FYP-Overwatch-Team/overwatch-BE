@@ -105,6 +105,15 @@ class KnowledgeGraphStore(Protocol):
     ) -> dict:
         """What a node references and what references it."""
 
+    async def linked_files(
+        self, repo_full_name: str, paths: Sequence[str], *, limit: int = 200,
+    ) -> dict[str, int]:
+        """Other files tied to these by code, each with how many ties, most first.
+
+        A tie is an import either way, a call, render, extend or implement between code in
+        the two files, or an HTTP route one file serves and the other requests.
+        """
+
     async def existing_edges(
         self, repo_full_name: str, edges: Sequence[tuple[str, str, str]],
     ) -> set[tuple[str, str, str]]:
