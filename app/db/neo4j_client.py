@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from neo4j import AsyncGraphDatabase
+from neo4j import AsyncGraphDatabase, NotificationDisabledClassification
 
 from app.core.config import get_settings
 
@@ -23,6 +23,9 @@ class Neo4jStore:
         self._driver = AsyncGraphDatabase.driver(
             uri or settings.neo4j_uri,
             auth=(user or settings.neo4j_user, password or settings.neo4j_password),
+            # labels and relationship types come from the enums, and a graph needn't hold every one yet (a
+            # Python repo has no RENDERS): Neo4j's "type does not exist" warnings would be log noise per query
+            notifications_disabled_classifications=[NotificationDisabledClassification.UNRECOGNIZED],
         )
 
     async def run(self, query: str, **params: Any) -> list[dict]:

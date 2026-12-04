@@ -142,7 +142,9 @@ async def _train_ranking_model(repo_full_name: str) -> None:
     """Train the repo's blast-radius ranking model when it's due; failing leaves the repo on the plain rules."""
     await _refresh_claim(repo_full_name)
     try:
-        outcome = await ranking_model.train_if_due(repo_full_name)
+        outcome = await ranking_model.train_if_due(
+            repo_full_name, keep_alive=lambda: _refresh_claim(repo_full_name),
+        )
     except Exception:
         logger.exception("ranking_model_failed", repo=repo_full_name)
         return
@@ -170,7 +172,7 @@ async def _claim(repo_full_name: str) -> bool:
 
 
 async def _refresh_claim(repo_full_name: str) -> None:
-    """Restart the lock's clock before a long stage, so a run past `parse_lock_stale_minutes` isn't taken for dead."""
+    """Restart the lock's clock before and through a long stage, so a run past `parse_lock_stale_minutes` isn't taken for dead."""
     await mongo.index_locks().update_one({"_id": repo_full_name}, {"$set": {"started_at": utcnow()}})
 
 

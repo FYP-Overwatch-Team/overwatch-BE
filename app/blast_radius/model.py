@@ -2,7 +2,8 @@
 
 Training replays the repo's counted history (see `replay`): the questions from its older
 commits teach a LightGBM ranker (lambdarank), and those from its newest fifth test it, next
-to both plain rules. It becomes the repo's ranking only if it beats both by `MIN_GAIN`;
+to both plain rules. It becomes the repo's ranking only if it beats both by `MIN_GAIN`,
+and puts what really changed no lower than they do (`beats_rules`);
 otherwise the repo stays on the rules, and the result is kept so the next index doesn't
 train again for nothing. The model served is the one tested, never one fitted afterwards.
 
@@ -33,8 +34,8 @@ import os
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 
 import structlog
@@ -91,6 +92,16 @@ PARAMS = {
     "num_threads": 1,  # a background job beside the API: one core
     "verbosity": -1,
 }
+#: the facts whose growth can only lift a file: changing together more never makes it less likely to change
+#: again. Without it, a small repo's model can learn that a busy file with no shared history beats one that
+#: changed with this file nearly every time
+RISING_FACTS = ("co_changes", "together_share", "reverse_share", "found_by_history")
+PARAMS["monotone_constraints"] = [1 if name in RISING_FACTS else 0 for name in FACT_NAMES]
+#: how often a long training stage shows the index lock it's alive: every this many code maps, and seconds
+KEEP_ALIVE_EVERY = 50
+KEEP_ALIVE_SECONDS = 60
+
+KeepAlive = Callable[[], Awaitable[object]]
 ROUNDS = 200
 
 _loaded: dict[str, tuple[datetime, object]] = {}
@@ -120,9 +131,11 @@ class Fitted:
     recall: dict[str, float]
     train_rows: int
     test_questions: int
+    #: how high the files that really changed came, in the top 10 (nDCG): recall alone can't see order
+    ndcg: dict[str, float] = field(default_factory=dict)
 
 
-async def train_if_due(repo_full_name: str) -> dict:
+async def train_if_due(repo_full_name: str, *, keep_alive: KeepAlive | None = None) -> dict:
     """Train the repo's model when it's due: enough history, and new facts or enough new commits since the last try."""
     if not available():
         return {"outcome": "lightgbm_unavailable"}
@@ -130,30 +143,32 @@ async def train_if_due(repo_full_name: str) -> dict:
     commits = state.get("commits", 0) if state and state.get("status") == CoChangeStatus.READY else 0
     if commits < get_settings().blast_radius_model_min_commits:
         return {"outcome": "too_little_history", "commits": commits}
+    # counted from every commit seen, which a recount never takes back (it resets `commits` to the newest few thousand)
+    seen = state.get("seen_commits", commits)
     stored = await mongo.ranking_models().find_one({"_id": repo_full_name}, {"model": 0})
     if stored:
-        # a recount restarts `commits` near the same total, so the difference still counts new commits
-        new = commits - stored.get("history_commits", 0)
+        new = seen - stored.get("history_commits", 0)
         settled = stored.get("fact_names") == list(FACT_NAMES) or stored.get("failed_at")
         if settled and new < get_settings().blast_radius_model_retrain_commits:
             return {"outcome": "up_to_date", "status": stored.get("status"), "new_commits": new}
     try:
-        return await train(repo_full_name, history_commits=commits)
+        return await train(repo_full_name, history_commits=seen, keep_alive=keep_alive)
     except Exception:
         # noted, so a failed run (Neo4j down, the worker stopped at its caps) isn't repeated on every push
         await mongo.ranking_models().update_one(
             {"_id": repo_full_name},
-            {"$set": {"failed_at": utcnow(), "history_commits": commits},
+            {"$set": {"failed_at": utcnow(), "history_commits": seen},
              "$setOnInsert": {"status": RankingModelStatus.REJECTED, "fact_names": list(FACT_NAMES)}},
             upsert=True,
         )
         raise
 
 
-async def train(repo_full_name: str, *, history_commits: int = 0) -> dict:
+async def train(repo_full_name: str, *, history_commits: int = 0, keep_alive: KeepAlive | None = None) -> dict:
     """Replay the repo's history, train and test a model, and keep the better of it and the current one.
 
-    `history_commits` is how many counted commits it rests on, so the next retrain knows when it's due.
+    `history_commits` is how many commits the repo had seen (`seen_commits`), so the next retrain knows when it's due.
+    `keep_alive` is called now and then through the long stages, so the index lock isn't taken for abandoned.
     """
     settings = get_settings()
     dest = service.history_dir(repo_full_name)
@@ -166,9 +181,9 @@ async def train(repo_full_name: str, *, history_commits: int = 0) -> dict:
 
     asking = asking_commits(ordered, max_files=max_files)
     existing = await shortlist.current_files(repo_full_name)
-    code_map = await _code_maps(repo_full_name, ordered, asking, existing)
+    code_map = await _code_maps(repo_full_name, ordered, asking, existing, keep_alive=keep_alive)
     current = await _current(repo_full_name)
-    fitted = await fit_isolated(ordered, code_map, max_files=max_files, current=current)
+    fitted = await fit_isolated(ordered, code_map, max_files=max_files, current=current, keep_alive=keep_alive)
     if fitted is None:
         # noted, so the next index doesn't replay the history again until more commits come
         checked = {"checked_at": utcnow(), "history_commits": history_commits}
@@ -183,15 +198,15 @@ async def train(repo_full_name: str, *, history_commits: int = 0) -> dict:
 
     # the current model is scored only if it loaded; one that didn't is replaced
     keep_current = CURRENT in fitted.recall and fitted.recall[CURRENT] > fitted.recall[MODEL]
-    best = fitted.recall[CURRENT if keep_current else MODEL]
-    rules_best = max(fitted.recall[name] for name in evaluation.BASELINES)
-    status = RankingModelStatus.ACTIVE if best >= rules_best + MIN_GAIN else RankingModelStatus.REJECTED
+    status = RankingModelStatus.ACTIVE if beats_rules(fitted, CURRENT if keep_current else MODEL) \
+        else RankingModelStatus.REJECTED
     record = {
         "status": status,
         "fact_names": list(FACT_NAMES),
         "checked_at": utcnow(),
         "history_commits": history_commits,
         "recall": fitted.recall,
+        "ndcg": fitted.ndcg,
         "test_questions": fitted.test_questions,
     }
     if not keep_current:
@@ -205,6 +220,19 @@ async def train(repo_full_name: str, *, history_commits: int = 0) -> dict:
     return {"outcome": "kept_current" if keep_current else "trained", "status": status,
             "test_questions": fitted.test_questions,
             **{f"recall_{name.replace(' ', '_')}": round(value, 3) for name, value in fitted.recall.items()}}
+
+
+def beats_rules(fitted: Fitted, name: str) -> bool:
+    """Whether `name` finds more of what changed than both rules, by `MIN_GAIN`, and puts it no lower than they do.
+
+    Order counts as well as what's found: the list is read top down, and a model that finds a
+    little more but buries the obvious file under weak ones would read worse than the rules.
+    """
+    if fitted.recall[name] < max(fitted.recall[rule] for rule in evaluation.BASELINES) + MIN_GAIN:
+        return False
+    if not fitted.ndcg:
+        return True
+    return fitted.ndcg[name] >= max(fitted.ndcg[rule] for rule in evaluation.BASELINES)
 
 
 async def _current(repo_full_name: str) -> str | None:
@@ -221,21 +249,31 @@ async def fit_isolated(
     *,
     max_files: int,
     current: str | None,
+    keep_alive: KeepAlive | None = None,
 ) -> Fitted | None:
     """`fit` in a worker process of its own, at low priority and capped in memory and CPU time.
 
-    "spawn": the worker mustn't inherit the API's event loop or open database sockets.
+    "spawn": the worker mustn't inherit the API's event loop or open database sockets. A run
+    cancelled (the API shutting down) kills the worker rather than waiting out its work.
     """
     pool = ProcessPoolExecutor(
         max_workers=1, mp_context=get_context("spawn"),
         initializer=_init_trainer, initargs=(TRAIN_MEMORY_MB, TRAIN_CPU_SECONDS),
     )
+    work = asyncio.get_running_loop().run_in_executor(
+        pool, functools.partial(_fit_from_text, ordered, code_map, max_files=max_files, current=current),
+    )
     try:
-        return await asyncio.get_running_loop().run_in_executor(
-            pool, functools.partial(_fit_from_text, ordered, code_map, max_files=max_files, current=current),
-        )
+        while not (await asyncio.wait({work}, timeout=KEEP_ALIVE_SECONDS))[0]:
+            if keep_alive is not None:
+                await keep_alive()
+        return work.result()
+    except BaseException:
+        work.cancel()
+        pool.kill_workers()
+        raise
     finally:
-        await asyncio.to_thread(pool.shutdown)
+        await asyncio.to_thread(pool.shutdown, cancel_futures=True)
 
 
 def _init_trainer(memory_mb: int, cpu_seconds: int) -> None:
@@ -313,6 +351,8 @@ def fit(
     booster = None
     names = (MODEL, *evaluation.BASELINES, *((CURRENT,) if current is not None else ()))
     scores = {name: [0, 0] for name in names}  # found, possible
+    gains = {name: 0.0 for name in names}  # nDCG summed over the questions with anything to find
+    findable = 0
     tested = 0
     for question in replay.questions(ordered, code_map=code_map, similar={}, max_files=max_files, warmup=asking[0]):
         if question.commit_index < cut:
@@ -341,9 +381,12 @@ def fit(
         for name, scorer in ((MODEL, booster), (CURRENT, current)):
             if scorer is not None:
                 orders[name] = _order(scorer, asked) if question.candidates else []
+        findable += possible > 0
         for name, order in orders.items():
-            scores[name][0] += sum(question.labels[index] for index in list(order)[:evaluation.TOP])
+            top = list(order)[:evaluation.TOP]
+            scores[name][0] += sum(question.labels[index] for index in top)
             scores[name][1] += possible
+            gains[name] += evaluation.ndcg(question.labels, top, possible)
 
     if booster is None or tested < MIN_TEST_QUESTIONS:
         return None
@@ -352,19 +395,25 @@ def fit(
         recall={name: found / possible if possible else 0.0 for name, (found, possible) in scores.items()},
         train_rows=rows,
         test_questions=tested,
+        ndcg={name: total / findable if findable else 0.0 for name, total in gains.items()},
     )
 
 
 async def _code_maps(
     repo_full_name: str, ordered: Sequence[tuple[history.Commit, list[str]]], asking: Iterable[int], existing: set[str],
+    *, keep_alive: KeepAlive | None = None,
 ) -> dict[str, dict[str, tuple[int, int]]]:
     """The code map of the files the questions ask about, most often changed first, up to `MAX_CODE_MAP_FILES`.
 
     Files gone from the repo have no code map today; the rest past the cap are replayed without one.
     """
     changed = Counter(path for index in asking for path in ordered[index][1] if path in existing)
-    return {path: await shortlist.code_map(repo_full_name, path)
-            for path, _ in changed.most_common(MAX_CODE_MAP_FILES)}
+    maps: dict[str, dict[str, tuple[int, int]]] = {}
+    for count, (path, _) in enumerate(changed.most_common(MAX_CODE_MAP_FILES), start=1):
+        maps[path] = await shortlist.code_map(repo_full_name, path)
+        if keep_alive is not None and count % KEEP_ALIVE_EVERY == 0:
+            await keep_alive()
+    return maps
 
 
 # --- serving ----------------------------------------------------------------------------

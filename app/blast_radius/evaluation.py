@@ -8,6 +8,7 @@ Questions are split by time, never at random: a model is trained on older commit
 tested on newer ones, as it will be used.
 """
 
+import math
 from collections.abc import Callable, Sequence
 
 from app.blast_radius import ranking
@@ -26,6 +27,14 @@ def recall_at(questions: Sequence[Question], order: Order, *, top: int = TOP) ->
         found += sum(question.labels[index] for index in list(order(question))[:top])
         possible += min(top, len(question.actual))
     return found / possible if possible else 0.0
+
+
+def ndcg(labels: Sequence[int], top: Sequence[int], possible: int) -> float:
+    """How high the files that really changed came in `top` (1: all first), out of the best `possible` allowed."""
+    if not possible:
+        return 0.0
+    found = sum(labels[index] / math.log2(place + 2) for place, index in enumerate(top))
+    return found / sum(1 / math.log2(place + 2) for place in range(possible))
 
 
 def split_by_time(questions: Sequence[Question], *, test_share: float = 0.2) -> tuple[list[Question], list[Question]]:

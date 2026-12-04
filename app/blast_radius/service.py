@@ -48,13 +48,12 @@ def history_dir(repo_full_name: str) -> Path:
 async def update(repo_full_name: str, token: str) -> dict:
     """Count the repo's commits not yet counted; returns what this run did, for the logs."""
     settings = get_settings()
+    stored = await repository.state(repo_full_name)
+    if _live(stored):
+        return {"outcome": "busy"}  # another run is counting it now; commits past its tip come with the next index
     dest = await _sync_history(repo_full_name, token, max_commits=settings.co_change_history_max_commits)
     tip = await git_cli.current_commit(dest)
 
-    stored = await repository.state(repo_full_name)
-    if (stored and stored.get("status") == CoChangeStatus.COUNTING
-            and stored.get("updated_at") and stored["updated_at"] > utcnow() - COUNTING_STALE):
-        return {"outcome": "busy"}  # another run is counting it now; commits past its tip come with the next index
     since = await _counted_until(dest, stored, tip)
     if since == tip:
         return {"outcome": "up_to_date"}
@@ -62,21 +61,28 @@ async def update(repo_full_name: str, token: str) -> dict:
     revisions = f"{since}..{tip}" if since else tip
     raw = await git_cli.history_log(dest, revisions, max_commits=settings.co_change_history_max_commits)
     commits = await asyncio.to_thread(history.parse_log, raw)
+    # every commit ever counted, which a recount (capped at the newest commits) never takes back: the
+    # ranking model's retraining counts from it
+    seen = (stored or {}).get("seen_commits", (stored or {}).get("commits", 0))
+    seen = seen + len(commits) if since else max(seen, len(commits))
     if since and any(commit.renames for commit in commits):
         since = None  # a rename moves past counts to a new name: recount the whole history under current names
         raw = await git_cli.history_log(dest, tip, max_commits=settings.co_change_history_max_commits)
         commits = await asyncio.to_thread(history.parse_log, raw)
 
+    run = uuid4().hex
+    if not await repository.claim(
+        repo_full_name, run=run, target=tip, read=stored, fresh=since is None, seen_commits=seen,
+    ):
+        return {"outcome": "busy"}  # another run claimed it since this one looked
     pruned = 0
     if since is None:
-        await repository.clear(repo_full_name)
+        await repository.clear_counts(repo_full_name)
     else:
         pruned = await repository.prune(
             repo_full_name, pair_limit=settings.co_change_pair_limit,
             before=utcnow() - timedelta(days=settings.co_change_prune_after_days),
         )
-    run = uuid4().hex
-    await repository.start_counting(repo_full_name, target=tip, run=run)
     counted, skipped, dropped = await _count(repo_full_name, commits, run=run)
     finished = counted is not None and await repository.finish_counting(
         repo_full_name, run=run, commit=tip, commits=counted, skipped_large=skipped,
@@ -86,6 +92,12 @@ async def update(repo_full_name: str, token: str) -> dict:
         return {"outcome": "taken_over"}
     return {"outcome": "recounted" if since is None else "caught_up", "commits": counted,
             "skipped_large": skipped, "pairs_pruned": pruned, "pairs_not_kept": dropped}
+
+
+def _live(stored: dict | None) -> bool:
+    """Whether another run is counting the repo now: it says so, and showed signs of life lately."""
+    return bool(stored and stored.get("status") == CoChangeStatus.COUNTING
+                and stored.get("updated_at") and stored["updated_at"] > utcnow() - COUNTING_STALE)
 
 
 async def current_files(repo_full_name: str) -> set[str] | None:

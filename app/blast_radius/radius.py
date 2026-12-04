@@ -11,10 +11,11 @@ import structlog
 from app.blast_radius import model, ranking, repository, service
 from app.blast_radius.facts import FileHistory
 from app.blast_radius.shortlist import Candidate, current_files, shortlist
-from app.core.constants import BlastRadiusMethod, CoChangeStatus
+from app.core.constants import BlastRadiusMethod
 from app.core.exceptions import NotFoundError
 from app.core.time import utcnow
 from app.db import mongo
+from app.services.facts_repository import get_facts_store
 
 logger = structlog.get_logger("app.blast_radius")
 
@@ -39,14 +40,17 @@ async def blast_radius(repo: dict, path: str, *, limit: int) -> dict:
     # question from its own commit's time), so a repo quiet for a while doesn't look stale to it
     now = state.get("last_commit_at") or utcnow()
     method, ranked = await _rank(repo_full_name, path, candidates, changed_history, now=now, limit=limit)
+    # a file can change with it without being code the diagram shows (.env.example, a lockfile)
+    charted = await get_facts_store().parsed(repo_full_name, [item.candidate.path for item in ranked])
     return {
         "repo_full_name": repo_full_name,
         "path": path,
         "ranked_by": method,
-        # how much history the counts rest on; zero while the first count hasn't finished
-        "history_commits": state.get("commits", 0) if state.get("status") == CoChangeStatus.READY else 0,
+        # how much history the counts rest on; zero until a first count or a recount finishes (a catch-up
+        # keeps the total it had)
+        "history_commits": state.get("commits", 0),
         "file_commits": changed_history.commits,
-        "files": [_serialise(item) for item in ranked],
+        "files": [_serialise(item, on_diagram=item.candidate.path in charted) for item in ranked],
     }
 
 
@@ -73,10 +77,11 @@ async def _histories(repo_full_name: str, paths: list[str]) -> dict[str, FileHis
     return {doc["path"]: FileHistory(doc["count"], doc.get("last_at")) async for doc in cursor}
 
 
-def _serialise(item: ranking.Ranked) -> dict:
+def _serialise(item: ranking.Ranked, *, on_diagram: bool) -> dict:
     candidate = item.candidate
     return {
         "path": candidate.path,
+        "on_diagram": on_diagram,
         "together_share": round(item.together_share, 3),
         "co_changes": candidate.co_changes,
         "co_changed_last": candidate.co_changed_last,

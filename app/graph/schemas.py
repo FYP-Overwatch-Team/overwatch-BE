@@ -146,6 +146,8 @@ class ViewOptions(BaseModel):
     max_nodes: int
     #: how many containers one view request may open
     max_expanded: int
+    #: whether GET /graph/blast-radius answers, so the UI asks it only then
+    blast_radius_enabled: bool = False
 
 
 class NodeChild(BaseModel):
@@ -237,6 +239,8 @@ class BlastRadiusFile(BaseModel):
     #: how alike their code reads (cosine), when both have vectors
     similarity: float | None
     reasons: list[str]
+    #: whether the architecture diagram has it: code the indexer parsed (not a config file or lockfile)
+    on_diagram: bool
 
 
 class BlastRadius(BaseModel):

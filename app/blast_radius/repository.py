@@ -2,14 +2,16 @@
 
 Every write is an atomic `$inc`/`$max` upsert on the natural key, so counts never go
 through a read-modify-write. A batch applied twice would double-count, which is what
-the `counting` status guards: it's set before a batch and cleared after, and a run
-that finds it still set recounts the repo from scratch, unless the run holding it
-showed signs of life lately (`heartbeat`): then it's left to finish.
+the `counting` status guards: a run claims the repo (`claim`, atomic) before its first
+batch and clears it after, and a run that finds it still set recounts the repo from
+scratch, unless the run holding it showed signs of life lately (`heartbeat`): then it's
+left to finish.
 """
 
 from datetime import datetime
 
 from pymongo import UpdateOne
+from pymongo.errors import DuplicateKeyError
 
 from app.blast_radius.history import Tally
 from app.core.constants import CoChangeStatus
@@ -26,13 +28,26 @@ async def state(repo: str) -> dict | None:
     return await mongo.co_change_state().find_one({"_id": repo})
 
 
-async def start_counting(repo: str, *, target: str, run: str) -> None:
-    """Mark the repo as being counted by `run`, which then keeps `updated_at` fresh with `heartbeat`."""
-    await mongo.co_change_state().update_one(
-        {"_id": repo},
-        {"$set": {"status": CoChangeStatus.COUNTING, "target": target, "run": run, "updated_at": utcnow()}},
-        upsert=True,
-    )
+async def claim(repo: str, *, run: str, target: str, read: dict | None, fresh: bool, seen_commits: int) -> bool:
+    """Mark the repo as being counted by `run`, only if its state is still the one `read`; False if another run got there.
+
+    Every write to the state moves `updated_at`, so it serves as the state's version: two runs
+    that read the same state can't both claim it. `fresh` starts the totals over for a recount.
+    `run` then keeps `updated_at` fresh with `heartbeat`.
+    """
+    now = utcnow()
+    update = {"$set": {"status": CoChangeStatus.COUNTING, "target": target, "run": run, "updated_at": now,
+                       "seen_commits": seen_commits}}
+    if fresh:
+        update["$unset"] = {"commit": "", "commits": "", "skipped_large": "", "last_commit_at": ""}
+    try:
+        if read is None:
+            await mongo.co_change_state().insert_one({"_id": repo, **update["$set"]})
+            return True
+        result = await mongo.co_change_state().update_one({"_id": repo, "updated_at": read.get("updated_at")}, update)
+    except DuplicateKeyError:
+        return False
+    return result.matched_count == 1
 
 
 async def heartbeat(repo: str, run: str) -> bool:
@@ -60,9 +75,14 @@ async def finish_counting(
 
 async def clear(repo: str) -> None:
     """Forget the repo's counts and where they reached, so the next run counts from scratch."""
+    await clear_counts(repo)
+    await mongo.co_change_state().delete_one({"_id": repo})
+
+
+async def clear_counts(repo: str) -> None:
+    """Forget the counts, keeping the state (a recount that has claimed it)."""
     await mongo.co_changes().delete_many({"repo": repo})
     await mongo.file_changes().delete_many({"repo": repo})
-    await mongo.co_change_state().delete_one({"_id": repo})
 
 
 async def add(repo: str, counts: Tally, *, pair_limit: int) -> int:

@@ -125,6 +125,57 @@ async def test_a_count_still_running_elsewhere_is_left_to_finish(source):
     assert await pairs() == {("api.py", "service.py"): 1}  # not cleared under the other run
 
 
+async def test_two_runs_that_read_the_same_state_count_it_once(source, monkeypatch):
+    change(source, "api.py", "service.py")
+    await blast_radius.update(REPO, "token")
+    change(source, "api.py", "service.py")
+    claim = counts_repository.claim
+
+    async def another_run_claims_first(repo, **kwargs):
+        # between this run reading the state and claiming it, another run claimed it
+        await mongo.co_change_state().update_one({"_id": repo}, {"$set": {
+            "status": CoChangeStatus.COUNTING, "run": "the other run", "updated_at": utcnow(),
+        }})
+        return await claim(repo, **kwargs)
+
+    monkeypatch.setattr(counts_repository, "claim", another_run_claims_first)
+
+    assert await blast_radius.update(REPO, "token") == {"outcome": "busy"}
+    assert await pairs() == {("api.py", "service.py"): 1}  # the new commit left to the run that claimed it
+
+
+async def test_a_count_running_elsewhere_is_seen_before_fetching(source, monkeypatch):
+    await mongo.co_change_state().insert_one({
+        "_id": REPO, "status": CoChangeStatus.COUNTING, "run": "alive", "updated_at": utcnow(),
+    })
+
+    async def no_fetch(*_args, **_kwargs):
+        raise AssertionError("the history copy is the other run's to fetch")
+
+    monkeypatch.setattr(blast_radius, "_sync_history", no_fetch)
+
+    assert await blast_radius.update(REPO, "token") == {"outcome": "busy"}
+
+
+async def test_a_recount_keeps_count_of_every_commit_seen(source, monkeypatch):
+    monkeypatch.setenv("CO_CHANGE_HISTORY_MAX_COMMITS", "3")
+    get_settings.cache_clear()
+    for _ in range(4):
+        change(source, "api.py", "util.py")
+    await blast_radius.update(REPO, "token")
+    first = await mongo.co_change_state().find_one({"_id": REPO})
+
+    change(source, "api.py", "util.py")
+    (source / "util.py").rename(source / "core.py")
+    commit_all(source, "rename util to core")  # a rename: a recount of the newest 3 commits
+    outcome = await blast_radius.update(REPO, "token")
+
+    state = await mongo.co_change_state().find_one({"_id": REPO})
+    assert outcome["outcome"] == "recounted"
+    assert state["commits"] <= 3  # what the counts rest on: capped
+    assert state["seen_commits"] == first["seen_commits"] + 2  # what a retrain counts from: never taken back
+
+
 async def test_a_run_whose_count_was_taken_over_stops_adding_to_it(source, monkeypatch):
     for _ in range(3):
         change(source, "api.py", "service.py")

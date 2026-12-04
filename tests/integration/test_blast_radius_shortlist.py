@@ -52,6 +52,26 @@ async def test_the_code_map_gives_direct_ties_then_the_ties_of_those(graph_store
     assert found == {"service.py": (1, 1), "db.py": (2, 1)}  # far.py is three steps away
 
 
+async def test_a_widely_tied_file_skips_the_second_step(graph_store, monkeypatch):
+    monkeypatch.setattr(shortlists, "SECOND_STEP_BELOW", 2)
+    await files_exist("config.py", "a.py", "b.py", "far.py")
+    await tie(graph_store, ("a.py", "config.py"), ("b.py", "config.py"), ("a.py", "far.py"))
+
+    found = {c.path: c.code_steps for c in await shortlist(REPO, "config.py")}
+
+    assert found == {"a.py": 1, "b.py": 1}  # enough direct ties: far.py, two steps away, isn't looked for
+
+
+async def test_the_second_step_fills_the_room_left_by_direct_ties(graph_store, monkeypatch):
+    monkeypatch.setattr(shortlists, "PER_SOURCE", 3)
+    await files_exist("api.py", "a.py", "b.py", "c.py", "d.py")
+    await tie(graph_store, ("api.py", "a.py"), ("api.py", "b.py"), ("a.py", "c.py"), ("a.py", "d.py"))
+
+    found = await shortlists.code_map(REPO, "api.py")
+
+    assert (len(found), found["a.py"][0], found["b.py"][0]) == (3, 1, 1)  # one two-step file fills the room
+
+
 async def test_history_gives_the_files_changed_together_from_either_side_of_the_pair(graph_store):
     await files_exist("api.py", "service.py", "models.py")
     await co_changed("api.py", "service.py", 5)

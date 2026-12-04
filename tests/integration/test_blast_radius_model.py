@@ -38,7 +38,7 @@ class StandIn:
 
 def fits(result, competing: list | None = None):
     """A stand-in for `model.fit_isolated` returning `result`, noting the current model it was sent."""
-    async def fit_isolated(_ordered, _code_map, *, max_files, current):
+    async def fit_isolated(_ordered, _code_map, *, max_files, current, keep_alive=None):
         if competing is not None:
             competing.append(current)
         return result
@@ -176,7 +176,7 @@ async def test_a_model_is_retrained_after_enough_new_commits_or_new_facts(
     await mongo.co_change_state().insert_one({"_id": REPO, "status": "ready", "commits": 900})
     trained = []
 
-    async def train(repo, *, history_commits):
+    async def train(repo, *, history_commits, **_):
         trained.append(history_commits)
         return {"outcome": "trained"}
 
@@ -191,6 +191,42 @@ async def test_a_model_is_retrained_after_enough_new_commits_or_new_facts(
     else:
         assert outcome == {"outcome": "up_to_date", "status": "rejected", "new_commits": 50}
         assert trained == []
+
+
+async def test_a_recount_doesnt_hold_back_retraining(lightgbm_present, monkeypatch):
+    # trained at 3150 commits seen; a rename recounted the newest 2950 since, and 100 more came
+    await mongo.co_change_state().insert_one(
+        {"_id": REPO, "status": "ready", "commits": 2950, "seen_commits": 3250},
+    )
+    trained = []
+
+    async def train(repo, *, history_commits, **_):
+        trained.append(history_commits)
+        return {"outcome": "trained"}
+
+    monkeypatch.setattr(model, "train", train)
+    await store_model(status=RankingModelStatus.ACTIVE, fact_names=list(FACT_NAMES), history_commits=3150)
+
+    assert await model.train_if_due(REPO) == {"outcome": "trained"}
+    assert trained == [3250]
+
+
+@pytest.mark.parametrize(("ndcg", "used"), [
+    ({"model": 0.40, "history first": 0.38, "code first": 0.30}, True),
+    ({"model": 0.36, "history first": 0.38, "code first": 0.30}, False),  # finds more, but lower down
+    ({}, True),  # a record from before order was measured
+])
+def test_a_model_must_also_put_what_changed_no_lower_than_the_rules(ndcg, used):
+    recall = {"model": 0.45, "history first": 0.40, "code first": 0.30}
+    fitted = model.Fitted("trees", recall, train_rows=900, test_questions=60, ndcg=ndcg)
+
+    assert model.beats_rules(fitted, model.MODEL) is used
+
+
+def test_more_change_together_never_lowers_a_score():
+    rising = {name for name, sign in zip(FACT_NAMES, model.PARAMS["monotone_constraints"], strict=True) if sign}
+
+    assert rising == {"co_changes", "together_share", "reverse_share", "found_by_history"}
 
 
 @pytest.mark.parametrize(("recall", "status"), [
@@ -296,7 +332,7 @@ async def test_a_failed_training_waits_for_more_commits_before_trying_again(ligh
     await mongo.co_change_state().insert_one({"_id": REPO, "status": "ready", "commits": 300})
     tries = []
 
-    async def failing(repo, *, history_commits):
+    async def failing(repo, *, history_commits, **_):
         tries.append(history_commits)
         raise TimeoutError("Neo4j")
 
@@ -319,7 +355,7 @@ async def test_a_failed_retrain_leaves_the_model_in_use(lightgbm_present, monkey
     await mongo.co_change_state().insert_one({"_id": REPO, "status": "ready", "commits": 300})
     await store_model(history_commits=100)
 
-    async def failing(_repo, *, history_commits):
+    async def failing(_repo, *, history_commits, **_):
         raise MemoryError
 
     monkeypatch.setattr(model, "train", failing)

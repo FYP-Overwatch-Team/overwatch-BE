@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from app.blast_radius import service
 from app.core.config import get_settings
 from app.db import mongo
 from app.knowledge_graph.build.model import EdgeType, GraphDelta, GraphEdge, GraphNode, NodeLabel
@@ -69,6 +70,28 @@ async def test_the_likeliest_files_come_first_with_their_reasons(client, ready, 
     assert service_py["co_changes"] == 6
     assert service_py["reasons"] == ["Changed with it in 6 of its 8 commits"]
     assert (util["code_steps"], util["co_changes"], util["reasons"]) == (1, 0, ["Tied to it in code (1 link)"])
+    assert all(f["on_diagram"] for f in body["files"])  # all code the indexer parsed
+
+
+async def test_a_catch_up_keeps_serving_the_history_already_counted(client, ready, blast_radius_on):
+    await mongo.co_change_state().update_one({"_id": REPO}, {"$set": {"status": "counting", "run": "r"}})
+
+    body = (await get(client, ready, path="api.py")).json()["data"]
+
+    assert body["history_commits"] == 40  # not 0, which would read as "still reading the history"
+
+
+async def test_a_file_the_diagram_doesnt_have_is_said_so(client, ready, blast_radius_on, monkeypatch):
+    async def every_file(_repo):
+        return {"api.py", "service.py", "models.py", "util.py", ".env.example"}
+
+    monkeypatch.setattr(service, "current_files", every_file)  # the history copy lists non-code files too
+    await mongo.co_changes().insert_one({"repo": REPO, "a": ".env.example", "b": "api.py", "count": 7, "last_at": WHEN})
+
+    files = (await get(client, ready, path="api.py")).json()["data"]["files"]
+
+    assert {f["path"]: f["on_diagram"] for f in files}[".env.example"] is False
+    assert {f["path"]: f["on_diagram"] for f in files}["service.py"] is True
 
 
 async def test_limit_keeps_only_the_top_files(client, ready, blast_radius_on):

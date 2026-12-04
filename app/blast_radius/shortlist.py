@@ -1,6 +1,6 @@
 """The files worth weighing when one file changes: a few hundred, from three cheap lookups, never a full scan.
 
-- **Code map**: files tied to it by imports, calls or routes, and the files tied to those (two steps).
+- **Code map**: files tied to it by imports, calls or routes, and, for a file with few, the files tied to those.
 - **History**: the files that most often changed in the same commit as it.
 - **Meaning**: the files whose code reads most like it, from the vectors already kept for code search.
 
@@ -9,6 +9,7 @@ turn, so no single lookup can crowd the others out, and keeps what each said abo
 file: those are the facts the ranking reads next. Files that no longer exist are left out.
 """
 
+import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +27,9 @@ SHORTLIST_SIZE = 300
 PER_SOURCE = 200
 #: the strongest direct ties whose own ties make the second step of the code map
 SECOND_STEP_FROM = 20
+#: a file with at least this many direct ties has candidates enough: the second step, two files away, would only
+#: add weak ones, and on a widely used file (settings, models) it's the slow part (seconds on Neo4j)
+SECOND_STEP_BELOW = 30
 
 
 @dataclass
@@ -52,20 +56,23 @@ async def shortlist(
     def found(other: str) -> Candidate:
         return candidates.setdefault(other, Candidate(other))
 
-    code = await code_map(repo_full_name, path)
+    code, history, alike, existing = await asyncio.gather(
+        code_map(repo_full_name, path), _co_changed(repo_full_name, path), similar(repo_full_name, path),
+        _given(existing) if existing is not None else current_files(repo_full_name),
+    )
     for other, (steps, ties) in code.items():
         found(other).code_steps, found(other).code_ties = steps, ties
-    history = await _co_changed(repo_full_name, path)
     for other, (count, last) in history.items():
         found(other).co_changes, found(other).co_changed_last = count, last
-    alike = await similar(repo_full_name, path)
     for other, score in alike.items():
         found(other).similarity = score
 
-    if existing is None:
-        existing = await current_files(repo_full_name)
     picked = take_in_turn([list(code), list(history), list(alike)], keep=existing - {path}, size=size)
     return [candidates[other] for other in picked]
+
+
+async def _given(files: set[str]) -> set[str]:
+    return files
 
 
 async def current_files(repo_full_name: str) -> set[str]:
@@ -81,11 +88,12 @@ async def code_map(repo_full_name: str, path: str) -> dict[str, tuple[int, int]]
     store = get_knowledge_graph_store()
     direct = await store.linked_files(repo_full_name, [path], limit=PER_SOURCE)
     found = {other: (1, ties) for other, ties in direct.items()}
-    if direct and len(found) < PER_SOURCE:
-        second = await store.linked_files(
-            repo_full_name, [path, *list(direct)[:SECOND_STEP_FROM]], limit=PER_SOURCE - len(found),
-        )
+    if direct and len(direct) < SECOND_STEP_BELOW:
+        # direct ties come back too (they're tied to `path`); only the rest are new, up to the room left
+        second = await store.linked_files(repo_full_name, [path, *list(direct)[:SECOND_STEP_FROM]], limit=PER_SOURCE)
         for other, ties in second.items():
+            if len(found) >= PER_SOURCE:
+                break
             found.setdefault(other, (2, ties))
     return found
 

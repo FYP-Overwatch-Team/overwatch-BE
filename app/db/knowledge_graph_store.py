@@ -84,6 +84,8 @@ FILE_TIE_TYPES = (
 )
 # how deep a file's own code sits: file → class → method → nested definition
 OWN_CODE_DEPTH = 3
+#: the tie types as one typed pattern, from the enum: Neo4j follows only these, rather than every relationship
+_TIE_PATTERN = "|".join(str(edge_type) for edge_type in FILE_TIE_TYPES)
 ALLOWED_DIRECTIONS = ("in", "out", "both")
 
 
@@ -514,18 +516,20 @@ class Neo4jKnowledgeGraphStore:
                   -[:{EdgeType.DEFINES}|{EdgeType.HAS_MEMBER}*0..{OWN_CODE_DEPTH}]->(own:{BASE_LABEL})
             WITH collect(DISTINCT own) AS owned
             UNWIND owned AS own
+            // the repo is checked after the walk, not in it: given `other.repo` inside, Neo4j starts
+            // from every node of the repo and checks each for a link (millions of reads), rather
+            // than walking out from the file's own code
             CALL (own) {{
-                MATCH (own)-[r]-(other:{BASE_LABEL} {{repo: $repo}})
-                WHERE type(r) IN $tie_types
+                MATCH (own)-[:{_TIE_PATTERN}]-(other)
                 RETURN other
                 UNION ALL
-                MATCH (own)-[:{EdgeType.REQUESTS}]->(other:{BASE_LABEL}:{NodeLabel.ROUTE})
+                MATCH (own)-[:{EdgeType.REQUESTS}]->(other:{NodeLabel.ROUTE})
                 RETURN other
                 UNION ALL
-                MATCH (own)-[:{EdgeType.HANDLES}]->(:{BASE_LABEL}:{NodeLabel.ROUTE})
-                      <-[:{EdgeType.REQUESTS}]-(other:{BASE_LABEL} {{repo: $repo}})
+                MATCH (own)-[:{EdgeType.HANDLES}]->(:{NodeLabel.ROUTE})<-[:{EdgeType.REQUESTS}]-(other)
                 RETURN other
             }}
+            WITH other WHERE other:{BASE_LABEL} AND other.repo = $repo
             WITH CASE WHEN other:{NodeLabel.FILE} THEN other.path ELSE other.file_path END AS path
             WHERE path IS NOT NULL AND NOT path IN $paths
             RETURN path, count(*) AS ties
@@ -533,7 +537,7 @@ class Neo4jKnowledgeGraphStore:
             LIMIT $limit
             """,
             repo=repo_full_name, ids=[file_id(repo_full_name, path) for path in paths], paths=list(paths),
-            tie_types=[str(edge_type) for edge_type in FILE_TIE_TYPES], limit=min(limit, NEIGHBOUR_LIMIT),
+            limit=min(limit, NEIGHBOUR_LIMIT),
         )
         return {row["path"]: row["ties"] for row in rows}
 

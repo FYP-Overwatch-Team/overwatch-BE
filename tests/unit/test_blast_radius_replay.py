@@ -162,3 +162,12 @@ def test_the_two_baselines_order_differently():
 
     assert evaluation.history_first(q) == [1, 0]
     assert evaluation.code_first(q) == [0, 1]
+
+
+def test_ndcg_rewards_what_changed_coming_first():
+    labels = [1, 0, 1, 0]
+
+    assert evaluation.ndcg(labels, [0, 2, 1, 3], 2) == 1.0
+    assert 0 < evaluation.ndcg(labels, [1, 3, 0, 2], 2) < evaluation.ndcg(labels, [0, 1, 2, 3], 2) < 1.0
+    assert evaluation.ndcg(labels, [1, 3], 2) == 0.0
+    assert evaluation.ndcg(labels, [0], 0) == 0.0

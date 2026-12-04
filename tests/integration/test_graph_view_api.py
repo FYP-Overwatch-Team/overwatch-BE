@@ -292,6 +292,8 @@ async def test_the_filter_vocabulary_is_served_to_the_client(client, ready):
     assert body["page_size"] == PAGE
     # Matches the request cap, so the UI can stop before the API would reject a view.
     assert body["max_expanded"] == 64
+    # off by default: the UI then never asks for a blast radius
+    assert body["blast_radius_enabled"] is False
 
 
 # -- Isolation and input handling -----------------------------------------
