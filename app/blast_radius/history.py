@@ -82,19 +82,30 @@ def _parse_commit(chunk: str) -> Commit | None:
     return Commit(sha=sha, at=datetime.fromtimestamp(int(timestamp), UTC), paths=frozenset(paths), renames=renames)
 
 
-def tally(commits: Iterable[Commit], *, max_files: int, names: dict[str, str] | None = None) -> Tally:
-    """Count `commits`, given newest first; commits touching more than `max_files` files are skipped.
+def under_current_names(
+    commits: Iterable[Commit], names: dict[str, str] | None = None,
+) -> Iterator[tuple[Commit, list[str]]]:
+    """Each commit (given newest first) with its paths, sorted, under the names their files have now.
 
-    Each path is counted under the name its file has now. Walking back in time, a rename
-    applies only to commits older than it, so a path reused for a new file keeps its own
-    history. `names` carries the renames seen in newer commits, and the result's `names`
-    is what to pass with the next, older batch.
+    Walking back in time, a rename applies only to commits older than it, so a path reused
+    for a new file keeps its own history. `names` holds the renames seen in newer commits
+    and is updated in place, so a caller working in batches passes the same dict along.
+    """
+    names = {} if names is None else names
+    for commit in commits:
+        yield commit, sorted({names.get(path, path) for path in commit.paths})
+        for old, new in commit.renames:
+            names[old] = names.get(new, new)
+
+
+def tally(commits: Iterable[Commit], *, max_files: int, names: dict[str, str] | None = None) -> Tally:
+    """Count `commits`, given newest first, under current names; commits touching more than `max_files` are skipped.
+
+    `names` carries the renames seen in newer commits, and the result's `names` is what to
+    pass with the next, older batch (see `under_current_names`).
     """
     result = Tally(names=dict(names or {}))
-    for commit in commits:
-        paths = sorted({result.names.get(path, path) for path in commit.paths})
-        for old, new in commit.renames:
-            result.names[old] = result.names.get(new, new)
+    for commit, paths in under_current_names(commits, result.names):
         if len(paths) > max_files:
             result.skipped_large += 1
             continue
@@ -102,13 +113,14 @@ def tally(commits: Iterable[Commit], *, max_files: int, names: dict[str, str] | 
         for path in paths:
             result.files[path] += 1
             _latest(result.file_last, path, commit.at)
-        for pair in _pairs(paths):
+        for pair in pairs(paths):
             result.pairs[pair] += 1
             _latest(result.pair_last, pair, commit.at)
     return result
 
 
-def _pairs(sorted_paths: list[str]) -> Iterator[tuple[str, str]]:
+def pairs(sorted_paths: list[str]) -> Iterator[tuple[str, str]]:
+    """Every pair from paths given sorted, each once, in sorted order."""
     for index, first in enumerate(sorted_paths):
         for second in sorted_paths[index + 1:]:
             yield first, second

@@ -139,6 +139,6 @@ async def test_a_file_with_nothing_known_about_it_has_an_empty_shortlist(graph_s
 
 
 def test_take_in_turn_skips_repeats_and_stops_at_the_size():
-    picked = shortlists._take_in_turn([["a", "b", "c"], ["a", "d"], []], keep={"a", "b", "c", "d"}, size=3)
+    picked = shortlists.take_in_turn([["a", "b", "c"], ["a", "d"], []], keep={"a", "b", "c", "d"}, size=3)
 
     assert picked == ["a", "d", "b"]

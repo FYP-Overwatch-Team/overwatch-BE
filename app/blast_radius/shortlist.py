@@ -52,7 +52,7 @@ async def shortlist(
     def found(other: str) -> Candidate:
         return candidates.setdefault(other, Candidate(other))
 
-    code = await _code_map(repo_full_name, path)
+    code = await code_map(repo_full_name, path)
     for other, (steps, ties) in code.items():
         found(other).code_steps, found(other).code_ties = steps, ties
     history = await _co_changed(repo_full_name, path)
@@ -64,7 +64,7 @@ async def shortlist(
 
     if existing is None:
         existing = await current_files(repo_full_name)
-    picked = _take_in_turn([list(code), list(history), list(similar)], keep=existing - {path}, size=size)
+    picked = take_in_turn([list(code), list(history), list(similar)], keep=existing - {path}, size=size)
     return [candidates[other] for other in picked]
 
 
@@ -76,7 +76,7 @@ async def current_files(repo_full_name: str) -> set[str]:
     return files
 
 
-async def _code_map(repo_full_name: str, path: str) -> dict[str, tuple[int, int]]:
+async def code_map(repo_full_name: str, path: str) -> dict[str, tuple[int, int]]:
     """Files tied to `path` by code: `(steps, ties)`, direct ties first, each step strongest first."""
     store = get_knowledge_graph_store()
     direct = await store.linked_files(repo_full_name, [path], limit=PER_SOURCE)
@@ -126,7 +126,7 @@ def _path_of(repo_full_name: str, ref_id: str) -> str | None:
     return ref_id[len(prefix):].partition("#")[0] or None
 
 
-def _take_in_turn(ranked: list[list[str]], *, keep: set[str], size: int) -> list[str]:
+def take_in_turn(ranked: list[list[str]], *, keep: set[str], size: int) -> list[str]:
     """One from each list in turn, best first, skipping repeats and anything not in `keep`, until `size`."""
     picked: dict[str, None] = {}
     iterators = [iter(paths) for paths in ranked]
