@@ -16,6 +16,7 @@ from datetime import timedelta
 import structlog
 from pymongo.errors import DuplicateKeyError
 
+from app.blast_radius import service as blast_radius
 from app.connectors import doc_sync, registry, repository as connectors, sync
 from app.core.config import get_settings
 from app.core.constants import ConnectorCategory, JobStatus
@@ -94,6 +95,8 @@ async def _index(repo_full_name: str, *, full: bool) -> None:
     })
     if code_embeddings.enabled():
         await _embed_code(repo, result.version, include_symbols=result.stats.get("symbol_layer") == "included")
+    if blast_radius.enabled():
+        await _count_co_changes(repo_full_name, token)
 
 
 async def _embed_code(repo: dict, version: str, *, include_symbols: bool) -> None:
@@ -116,6 +119,21 @@ async def _embed_code(repo: dict, version: str, *, include_symbols: bool) -> Non
         await code_embeddings.delete_repo(repo_full_name)
         return
     await repository.update_all(repo_full_name, {"graph_stats.embeddings": counts})
+
+
+async def _count_co_changes(repo_full_name: str, token: str) -> None:
+    """Count which files changed together; the graph is already written, so failing here never fails the index."""
+    try:
+        outcome = await blast_radius.update(repo_full_name, token)
+    except Exception:
+        # git or Mongo trouble: the counts stay where they were, and the next index tries again
+        logger.exception("co_changes_failed", repo=repo_full_name)
+        return
+    # disconnected everywhere while it ran: the purge has been, so what this run wrote goes too
+    if await repository.find_any(repo_full_name) is None:
+        await blast_radius.delete_repo(repo_full_name)
+        return
+    logger.info("co_changes_counted", repo=repo_full_name, **outcome)
 
 
 async def _claim(repo_full_name: str) -> bool:

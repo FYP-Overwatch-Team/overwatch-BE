@@ -194,6 +194,48 @@ async def current_commit(dest: Path) -> str:
     return (await run(["rev-parse", "HEAD"], cwd=dest)).strip()
 
 
+# History copies hold commits and trees but no file contents ("blobless"), so a long history stays small.
+# `git log --raw` reads trees only; were anything to ask for a missing file, the local command has no network
+# protocol allowed (see `build_environment`), so it fails instead of downloading.
+
+
+async def clone_history(repo_full_name: str, token: str, dest: Path, *, max_commits: int) -> None:
+    """A bare, contents-free copy of the default branch's last `max_commits` commits; `dest` must not exist."""
+    url = remote_url(repo_full_name)
+    await run(
+        ["clone", "--bare", "--filter=blob:none", "--depth", str(max_commits), "--single-branch", "--no-tags",
+         "--", url, str(dest)],
+        url=url,
+        token=token,
+    )
+
+
+async def fetch_history(dest: Path, repo_full_name: str, token: str) -> None:
+    """Bring a history copy up to the remote default branch's tip."""
+    url = remote_url(repo_full_name)
+    await run(["fetch", "--filter=blob:none", "--no-tags", url, "HEAD"], url=url, token=token, cwd=dest)
+    # the branch follows the tip, so what was fetched stays reachable
+    await run(["update-ref", "HEAD", "FETCH_HEAD"], cwd=dest)
+
+
+async def is_ancestor(dest: Path, ancestor: str, descendant: str) -> bool:
+    """Whether `ancestor` is in `descendant`'s history; False too when it isn't in the copy at all (a force push)."""
+    try:
+        await run(["merge-base", "--is-ancestor", ancestor, descendant], cwd=dest)
+    except GitCommandError:
+        return False
+    return True
+
+
+async def history_log(dest: Path, revisions: str, *, max_commits: int) -> str:
+    """Raw `git log` of which files each non-merge commit changed, newest first; parsed by `blast_radius.history`."""
+    return await run(
+        ["log", "--no-merges", "--raw", "--no-renames", "--no-abbrev", "-z", f"--max-count={max_commits}",
+         "--format=%x01%H %ct %P", revisions, "--"],
+        cwd=dest,
+    )
+
+
 async def read_blob(dest: Path, commit: str, path: str, *, max_bytes: int) -> str | None:
     """A file's text as of `commit`; None when it's missing, not a file or over `max_bytes`.
 

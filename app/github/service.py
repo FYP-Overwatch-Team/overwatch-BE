@@ -131,9 +131,11 @@ async def _purge(repo_full_name: str) -> None:
     from app.services.facts_repository import get_facts_store
     from app.db.knowledge_graph_store import get_knowledge_graph_store
     from app.embeddings import code as code_embeddings
+    from app.blast_radius import service as blast_radius
 
     await get_knowledge_graph_store().delete_repository(repo_full_name)
     await get_facts_store().delete_repo(repo_full_name)
     await code_embeddings.delete_repo(repo_full_name)
     await checkout.remove(repo_full_name)
+    await blast_radius.delete_repo(repo_full_name)
 

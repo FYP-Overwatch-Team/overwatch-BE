@@ -8,6 +8,7 @@ from app.core.config import get_settings
 from app.db import mongo
 from app.knowledge_graph.build.model import EdgeType, GraphDelta, GraphEdge, GraphNode, NodeLabel
 from app.knowledge_graph.facts import FileFacts
+from app.blast_radius import service as blast_radius
 from app.github import checkout as checkouts
 from app.services.facts_repository import InMemoryFactsStore, use_facts_store
 from app.db.knowledge_graph_store import (
@@ -47,6 +48,10 @@ async def seed_everything(user_id: str, facts, graph, checkout_root) -> None:
     checkout = checkouts.repo_workdir(REPO)
     (checkout / "src").mkdir(parents=True, exist_ok=True)
     (checkout / "src" / "a.py").write_text("x = 1\n")
+    await mongo.co_changes().insert_one({"repo": REPO, "a": "a.py", "b": "b.py", "count": 2, "last_at": now})
+    await mongo.file_changes().insert_one({"repo": REPO, "path": "a.py", "count": 2, "last_at": now})
+    await mongo.co_change_state().insert_one({"_id": REPO, "status": "ready", "commit": "sha-1"})
+    blast_radius.history_dir(REPO).mkdir(parents=True)
 
 
 @pytest.fixture
@@ -75,6 +80,11 @@ async def test_disconnect_removes_every_trace(client, stores, checkout_root):
     assert await facts.load_all(REPO) == {}
     assert await graph.node_ids(REPO) == set()
     assert not checkout.exists()  # the source code is gone from disk
+    # which files changed together, and the history copy they were counted from
+    assert await mongo.co_changes().count_documents({"repo": REPO}) == 0
+    assert await mongo.file_changes().count_documents({"repo": REPO}) == 0
+    assert await mongo.co_change_state().count_documents({"_id": REPO}) == 0
+    assert not blast_radius.history_dir(REPO).exists()
 
 
 async def test_disconnecting_an_unconnected_repository_is_a_404(client, stores, checkout_root):

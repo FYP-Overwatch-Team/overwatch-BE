@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from app.blast_radius import service as blast_radius
+from app.core.config import get_settings
 from app.core.time import utcnow
 from app.db import mongo
 from app.github import checkout
@@ -278,3 +280,52 @@ async def test_a_graph_with_no_recorded_shape_is_rebuilt(record_pipeline_full_fl
     await _insert_repo()
     await jobs._index(REPO, full=False)
     assert record_pipeline_full_flag == [True]
+
+
+@pytest.fixture
+def record_co_change_runs(monkeypatch, record_pipeline_full_flag):
+    """Indexing with the real job but no pipeline work, recording what the co-change step is asked to do."""
+    calls: list[tuple[str, str]] = []
+
+    async def fake_update(repo_full_name, token):
+        calls.append((repo_full_name, token))
+        return {"outcome": "up_to_date"}
+
+    monkeypatch.setattr(blast_radius, "update", fake_update)
+    return calls
+
+
+async def test_co_changes_are_not_counted_while_blast_radius_is_off(record_co_change_runs):
+    await _insert_repo()
+
+    await jobs.run_index(REPO, full=True)
+
+    assert record_co_change_runs == []
+    assert (await _repo_doc())["parse_status"] == "done"
+
+
+async def test_co_changes_are_counted_after_an_index_when_on(monkeypatch, record_co_change_runs):
+    monkeypatch.setenv("BLAST_RADIUS_ENABLED", "true")
+    get_settings.cache_clear()
+    await _insert_repo()
+
+    await jobs.run_index(REPO, full=True)
+
+    assert record_co_change_runs == [(REPO, "ghs_installation")]
+
+
+async def test_a_co_change_failure_never_fails_the_index(monkeypatch, record_pipeline_full_flag):
+    monkeypatch.setenv("BLAST_RADIUS_ENABLED", "true")
+    get_settings.cache_clear()
+
+    async def exploding(repo_full_name, token):
+        raise RuntimeError("history fetch exploded")
+
+    monkeypatch.setattr(blast_radius, "update", exploding)
+    await _insert_repo()
+
+    await jobs.run_index(REPO, full=True)
+
+    doc = await _repo_doc()
+    assert doc["parse_status"] == "done"
+    assert doc["parse_error"] is None

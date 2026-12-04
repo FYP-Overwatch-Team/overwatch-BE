@@ -128,6 +128,14 @@ class Settings(BaseSettings):
 
     # Every git invocation is bounded; a hung clone must not pin a worker.
     git_command_timeout_seconds: int = 300
+
+    # blast radius ("this file changed, what else usually changes?"); off until it's ready to show
+    blast_radius_enabled: bool = False
+    # how many recent commits are counted, a commit touching more files than this is a sweep (formatting,
+    # renames) and teaches nothing about which files belong together, and the most file pairs kept per repo
+    co_change_history_max_commits: int = 3000
+    co_change_max_files_per_commit: int = 50
+    co_change_pair_limit: int = 50_000
     # A parse lock older than this is assumed to belong to a crashed run and
     # can be reclaimed, so a restart mid-parse cannot wedge a repository.
     parse_lock_stale_minutes: int = 15

@@ -75,6 +75,13 @@ class JobStatus(StrEnum):
     FAILED = "failed"
 
 
+class CoChangeStatus(StrEnum):
+    """Where a repo's co-change counts stand; `counting` left behind by a crash means they can't be trusted."""
+
+    COUNTING = "counting"
+    READY = "ready"
+
+
 class StatusCategory(StrEnum):
     """A board column."""
 
