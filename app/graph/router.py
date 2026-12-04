@@ -9,11 +9,13 @@ from typing import Annotated
 from fastapi import Depends, Query, Response
 
 from app.api.deps import require_connected_repo
+from app.blast_radius.radius import blast_radius
 from app.core.responses import WithMeta, api_router
 from app.graph import service
 from app.graph.schemas import (
     MAX_NODE_ID,
     MAX_SOURCE_PATH,
+    BlastRadius,
     GraphStats,
     GraphView,
     GraphViewBody,
@@ -31,6 +33,7 @@ router = api_router(prefix="/graph", tags=["graph"])
 #: Caps on what one request may pull back, so a crafted query cannot ask for an unbounded traversal.
 MAX_SEARCH_RESULTS = 50
 MAX_NEIGHBOURS = 500
+MAX_BLAST_RADIUS = 50
 MIN_SEARCH_TERM = 2
 
 ConnectedRepo = Annotated[dict, Depends(require_connected_repo)]
@@ -102,6 +105,16 @@ async def get_source(
 ) -> SourceFile:
     """A file as of a commit (by default the indexed one), for reading the code an answer cites."""
     return await service.source(repo, path, commit_sha)
+
+
+@router.get("/blast-radius")
+async def get_blast_radius(
+    repo: ConnectedRepo,
+    path: Annotated[str, Query(min_length=1, max_length=MAX_SOURCE_PATH)],
+    limit: Annotated[int, Query(ge=1, le=MAX_BLAST_RADIUS)] = 10,
+) -> BlastRadius:
+    """The files most likely to need changing when `path` does, with the reasons; 404 while the feature is off."""
+    return await blast_radius(repo, path, limit=limit)
 
 
 @router.get("/stats")

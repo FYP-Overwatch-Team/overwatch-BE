@@ -82,6 +82,12 @@ class CoChangeStatus(StrEnum):
     READY = "ready"
 
 
+class BlastRadiusMethod(StrEnum):
+    """How a blast radius was ordered: a plain rule, or (once a repo has enough history) a model trained on it."""
+
+    RULES = "rules"
+
+
 class StatusCategory(StrEnum):
     """A board column."""
 

@@ -40,8 +40,13 @@ class Candidate:
     similarity: float | None = None
 
 
-async def shortlist(repo_full_name: str, path: str, *, size: int = SHORTLIST_SIZE) -> list[Candidate]:
-    """The files worth weighing when `path` changes, best spread over the three lookups first."""
+async def shortlist(
+    repo_full_name: str, path: str, *, size: int = SHORTLIST_SIZE, existing: set[str] | None = None,
+) -> list[Candidate]:
+    """The files worth weighing when `path` changes, best spread over the three lookups first.
+
+    `existing` is the repo's current files when the caller already has them (`current_files`).
+    """
     candidates: dict[str, Candidate] = {}
 
     def found(other: str) -> Candidate:
@@ -57,12 +62,13 @@ async def shortlist(repo_full_name: str, path: str, *, size: int = SHORTLIST_SIZ
     for other, score in similar.items():
         found(other).similarity = score
 
-    existing = await _current_files(repo_full_name)
+    if existing is None:
+        existing = await current_files(repo_full_name)
     picked = _take_in_turn([list(code), list(history), list(similar)], keep=existing - {path}, size=size)
     return [candidates[other] for other in picked]
 
 
-async def _current_files(repo_full_name: str) -> set[str]:
+async def current_files(repo_full_name: str) -> set[str]:
     """The repo's files now: from the history copy, which has every file, else the code files the graph parsed."""
     files = await service.current_files(repo_full_name)
     if files is None:
