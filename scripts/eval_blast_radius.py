@@ -6,6 +6,9 @@ one, how many were in the top 10 suggested. Everything runs in memory: no databa
 network and no model calls, and nothing is written. Code likeness is left out, since it
 would need the embedding API.
 
+With LightGBM installed (a dev dependency, never in the production image) it also trains
+a ranking model on the older questions and scores it the same way, next to the rules.
+
     uv run python scripts/eval_blast_radius.py .                 # this repository
     uv run python scripts/eval_blast_radius.py ../other-repo --test-share 0.3
 """
@@ -51,7 +54,45 @@ async def main(args) -> None:
     print(f"  co-changed files the shortlist held: {in_shortlist:.0%}")
     for name, order in evaluation.BASELINES.items():
         print(f"  {name:14s} recall@{evaluation.TOP}: {evaluation.recall_at(test, order):.1%}")
+    model_order = _trained_order(train, seed=args.seed)
+    if model_order is not None:
+        print(f"  {'lightgbm':14s} recall@{evaluation.TOP}: {evaluation.recall_at(test, model_order):.1%}")
     print(f"  ({time.perf_counter() - started:.1f}s)")
+
+
+def _trained_order(train, *, seed: int):
+    """A LightGBM ranker trained on `train` (each question one group), as an ordering; None without LightGBM."""
+    try:
+        import lightgbm
+        import numpy
+    except (ImportError, OSError) as exc:  # OSError: the OpenMP runtime it links against is missing
+        print(f"  lightgbm       skipped ({type(exc).__name__}: {str(exc).splitlines()[0][:80]})")
+        return None
+
+    groups = [q for q in train if q.candidates]
+    # the native API: the scikit-learn wrapper would need scikit-learn too
+    dataset = lightgbm.Dataset(
+        numpy.array([row for q in groups for row in q.facts], dtype=float),
+        label=numpy.array([int(label) for q in groups for label in q.labels]),
+        group=[len(q.candidates) for q in groups],
+    )
+    model = lightgbm.train(
+        {
+            "objective": "lambdarank", "metric": "ndcg", "learning_rate": 0.05, "num_leaves": 15,
+            "min_data_in_leaf": 10, "bagging_fraction": 0.8, "bagging_freq": 1, "feature_fraction": 0.8,
+            "seed": seed, "deterministic": True, "num_threads": 1, "verbosity": -1,
+        },
+        dataset,
+        num_boost_round=200,
+    )
+
+    def order(question):
+        if not question.candidates:
+            return []
+        scores = model.predict(numpy.array(question.facts, dtype=float))
+        return sorted(range(len(scores)), key=lambda index: -scores[index])
+
+    return order
 
 
 def _git(root: Path, *args: str) -> str:
@@ -65,4 +106,5 @@ if __name__ == "__main__":  # the indexer's worker processes import this file ag
     parser.add_argument("--max-commits", type=int, default=3000)
     parser.add_argument("--max-files", type=int, default=50, help="commits touching more files are skipped")
     parser.add_argument("--warmup", type=int, default=0, help="commits counted before questions are asked")
+    parser.add_argument("--seed", type=int, default=7, help="the model's random seed")
     asyncio.run(main(parser.parse_args()))
