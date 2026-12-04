@@ -2,13 +2,15 @@
 
 import os
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from app.blast_radius import service as blast_radius
+from app.blast_radius import repository as counts_repository, service as blast_radius
 from app.core.config import get_settings
 from app.core.constants import CoChangeStatus
+from app.core.time import utcnow
 from app.db import mongo
 from app.integrations import git_cli
 from tests.git_fixtures import commit_all
@@ -70,6 +72,8 @@ async def test_the_first_run_counts_the_history(source):
     state = await mongo.co_change_state().find_one({"_id": REPO})
     assert state["status"] == CoChangeStatus.READY
     assert state["commit"] == tip
+    assert "run" not in state
+    assert abs((utcnow() - state["last_commit_at"]).total_seconds()) < 600  # the newest commit, made just now
 
 
 async def test_a_later_run_counts_only_the_new_commits(source):
@@ -95,8 +99,10 @@ async def test_nothing_new_changes_nothing(source):
 async def test_a_run_that_died_partway_is_recounted_not_added_twice(source):
     change(source, "api.py", "service.py")
     await blast_radius.update(REPO, "token")
-    # as if a run had written some counts and then the process died
-    await mongo.co_change_state().update_one({"_id": REPO}, {"$set": {"status": CoChangeStatus.COUNTING}})
+    # as if a run had written some counts and then the process died: no sign of life since
+    await mongo.co_change_state().update_one({"_id": REPO}, {"$set": {
+        "status": CoChangeStatus.COUNTING, "run": "dead", "updated_at": utcnow() - timedelta(minutes=20),
+    }})
     await mongo.co_changes().update_one({"repo": REPO, "a": "api.py"}, {"$inc": {"count": 5}})
 
     change(source, "api.py", "service.py")
@@ -104,6 +110,41 @@ async def test_a_run_that_died_partway_is_recounted_not_added_twice(source):
 
     assert outcome["outcome"] == "recounted"
     assert await pairs() == {("api.py", "service.py"): 2}
+
+
+async def test_a_count_still_running_elsewhere_is_left_to_finish(source):
+    change(source, "api.py", "service.py")
+    await blast_radius.update(REPO, "token")
+    await mongo.co_change_state().update_one({"_id": REPO}, {"$set": {
+        "status": CoChangeStatus.COUNTING, "run": "alive", "updated_at": utcnow() - timedelta(minutes=1),
+    }})
+
+    change(source, "api.py", "service.py")
+
+    assert await blast_radius.update(REPO, "token") == {"outcome": "busy"}
+    assert await pairs() == {("api.py", "service.py"): 1}  # not cleared under the other run
+
+
+async def test_a_run_whose_count_was_taken_over_stops_adding_to_it(source, monkeypatch):
+    for _ in range(3):
+        change(source, "api.py", "service.py")
+    monkeypatch.setattr(blast_radius, "BATCH_COMMITS", 1)
+    batches = []
+    add = counts_repository.add
+
+    async def add_then_lose_the_repo(repo, counts, *, pair_limit):
+        batches.append(counts.commits)
+        dropped = await add(repo, counts, pair_limit=pair_limit)
+        # another run reclaims the repo after the first batch
+        await mongo.co_change_state().update_one({"_id": repo}, {"$set": {"run": "the other run"}})
+        return dropped
+
+    monkeypatch.setattr(counts_repository, "add", add_then_lose_the_repo)
+
+    assert await blast_radius.update(REPO, "token") == {"outcome": "taken_over"}
+    assert batches == [1]
+    state = await mongo.co_change_state().find_one({"_id": REPO})
+    assert (state["status"], state["run"]) == (CoChangeStatus.COUNTING, "the other run")  # its run, untouched
 
 
 async def test_a_force_push_that_drops_counted_commits_starts_over(source):
@@ -157,6 +198,37 @@ async def test_a_full_repo_keeps_counting_its_pairs_but_adds_no_new_ones(source,
 
     assert outcome["pairs_not_kept"] == 1
     assert await pairs() == {("api.py", "service.py"): 2}
+
+
+async def test_a_full_repo_forgets_weak_old_pairs_so_new_files_find_room(source, monkeypatch):
+    monkeypatch.setenv("CO_CHANGE_PAIR_LIMIT", "1")
+    monkeypatch.setenv("CO_CHANGE_PRUNE_AFTER_DAYS", "0")  # every pair is old enough
+    get_settings.cache_clear()
+    change(source, "api.py", "service.py")
+    await blast_radius.update(REPO, "token")
+
+    change(source, "api.py", "models.py")
+    outcome = await blast_radius.update(REPO, "token")
+
+    assert (outcome["pairs_pruned"], outcome["pairs_not_kept"]) == (1, 0)
+    assert await pairs() == {("api.py", "models.py"): 1}
+
+
+async def test_only_pairs_seen_once_and_long_ago_are_pruned_and_only_when_nearly_full():
+    long_ago, lately = datetime(2025, 1, 1, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC)
+    cutoff = datetime(2026, 6, 1, tzinfo=UTC)
+    await mongo.co_changes().insert_many([
+        {"repo": REPO, "a": "a.py", "b": "once-long-ago.py", "count": 1, "last_at": long_ago},
+        {"repo": REPO, "a": "a.py", "b": "twice-long-ago.py", "count": 2, "last_at": long_ago},
+        {"repo": REPO, "a": "a.py", "b": "once-lately.py", "count": 1, "last_at": lately},
+        {"repo": "someone/else", "a": "a.py", "b": "b.py", "count": 1, "last_at": long_ago},
+    ])
+
+    assert await counts_repository.prune(REPO, pair_limit=4, before=cutoff) == 0  # 3 of 4: not yet 90% full
+    assert await counts_repository.prune(REPO, pair_limit=3, before=cutoff) == 1
+
+    assert sorted((await pairs())) == [("a.py", "once-lately.py"), ("a.py", "twice-long-ago.py")]
+    assert await mongo.co_changes().count_documents({"repo": "someone/else"}) == 1
 
 
 async def test_the_history_copy_is_kept_apart_from_the_checkout_and_has_no_file_contents(source):

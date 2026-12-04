@@ -6,13 +6,22 @@ to both plain rules. It becomes the repo's ranking only if it beats both by `MIN
 otherwise the repo stays on the rules, and the result is kept so the next index doesn't
 train again for nothing. The model served is the one tested, never one fitted afterwards.
 
+After `blast_radius_model_retrain_commits` more commits it's trained again. The current
+model is tested on the same newest commits, which neither model learned from, and
+whichever did better is kept; it's used only if it beats the rules. So a retrain can
+never make a repo's ranking worse than what it had, as far as its newest commits show.
+
 Code likeness isn't replayed (it would mean a vector search per file), so the model learns
 nothing from it; at serving it ranks on the same other facts, and likeness still shows in
 the reasons.
 
-Bounded on large repos: questions come from at most `MAX_QUESTION_COMMITS` commits (earlier
-ones still count), code-map lookups stop at `MAX_CODE_MAP_FILES` files, the newest
-`MAX_TRAIN_ROWS` training rows are kept, and test questions are scored as they stream.
+Bounded on large repos: the newest `MAX_REPLAY_COMMITS` commits are replayed; questions come
+from the newest of those, up to `MAX_QUESTION_COMMITS` commits and `MAX_QUESTIONS` questions
+(the rest still count); code-map lookups stop at `MAX_CODE_MAP_FILES` files; the newest
+`MAX_TRAIN_ROWS` training rows are kept; and test questions are scored as they stream. The
+replay and training run in a worker process of their own (`fit_isolated`), at low priority
+and capped in memory and CPU time, so the API stays responsive and a run that overruns is
+the worker killed, never the API. A run that fails waits for more commits before trying again.
 
 LightGBM runs on the OpenMP runtime (libgomp1 in the image). Where it can't load,
 `available()` is False and every repo is ranked by the rules.
@@ -20,7 +29,10 @@ LightGBM runs on the OpenMP runtime (libgomp1 in the image). Where it can't load
 
 import asyncio
 import functools
+import os
 from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -36,16 +48,30 @@ from app.core.time import utcnow
 from app.db import mongo
 from app.integrations import git_cli
 
+try:
+    import resource
+except ImportError:  # not on every platform; the worker then runs without its caps
+    resource = None
+
 logger = structlog.get_logger("app.blast_radius")
 
+#: the names a model's recall is kept under: the one just trained, and the one the repo had
+MODEL = "model"
+CURRENT = "current"
 #: how much better than the better rule (recall@10, as a share) a model must do to be used
 MIN_GAIN = 0.01
 #: below this many test questions a comparison says too little to act on
 MIN_TEST_QUESTIONS = 30
 TEST_SHARE = 0.2
+MAX_REPLAY_COMMITS = 1500
 MAX_QUESTION_COMMITS = 600
+#: one question per file a commit changed; this many bound the facts worked out, so the time a run takes
+MAX_QUESTIONS = 4000
 MAX_CODE_MAP_FILES = 2000
 MAX_TRAIN_ROWS = 300_000
+#: the training worker's caps: address space, and CPU seconds before the kernel stops it
+TRAIN_MEMORY_MB = 1536
+TRAIN_CPU_SECONDS = 900
 #: how many facts a reason names, of those that lifted a file most
 REASON_FACTS = 2
 #: loaded models kept in memory, one per repo
@@ -97,7 +123,7 @@ class Fitted:
 
 
 async def train_if_due(repo_full_name: str) -> dict:
-    """Train the repo's model unless it has one for the current facts or too little history; what happened, for the logs."""
+    """Train the repo's model when it's due: enough history, and new facts or enough new commits since the last try."""
     if not available():
         return {"outcome": "lightgbm_unavailable"}
     state = await mongo.co_change_state().find_one({"_id": repo_full_name})
@@ -105,49 +131,160 @@ async def train_if_due(repo_full_name: str) -> dict:
     if commits < get_settings().blast_radius_model_min_commits:
         return {"outcome": "too_little_history", "commits": commits}
     stored = await mongo.ranking_models().find_one({"_id": repo_full_name}, {"model": 0})
-    if stored and stored.get("fact_names") == list(FACT_NAMES):
-        return {"outcome": "already_trained", "status": stored["status"]}
-    return await train(repo_full_name)
+    if stored:
+        # a recount restarts `commits` near the same total, so the difference still counts new commits
+        new = commits - stored.get("history_commits", 0)
+        settled = stored.get("fact_names") == list(FACT_NAMES) or stored.get("failed_at")
+        if settled and new < get_settings().blast_radius_model_retrain_commits:
+            return {"outcome": "up_to_date", "status": stored.get("status"), "new_commits": new}
+    try:
+        return await train(repo_full_name, history_commits=commits)
+    except Exception:
+        # noted, so a failed run (Neo4j down, the worker stopped at its caps) isn't repeated on every push
+        await mongo.ranking_models().update_one(
+            {"_id": repo_full_name},
+            {"$set": {"failed_at": utcnow(), "history_commits": commits},
+             "$setOnInsert": {"status": RankingModelStatus.REJECTED, "fact_names": list(FACT_NAMES)}},
+            upsert=True,
+        )
+        raise
 
 
-async def train(repo_full_name: str) -> dict:
-    """Replay the repo's history, train and test a model, and keep it; it's used only if it beat the rules."""
+async def train(repo_full_name: str, *, history_commits: int = 0) -> dict:
+    """Replay the repo's history, train and test a model, and keep the better of it and the current one.
+
+    `history_commits` is how many counted commits it rests on, so the next retrain knows when it's due.
+    """
     settings = get_settings()
     dest = service.history_dir(repo_full_name)
     tip = await git_cli.current_commit(dest)
-    raw = await git_cli.history_log(dest, tip, max_commits=settings.co_change_history_max_commits)
+    raw = await git_cli.history_log(
+        dest, tip, max_commits=min(settings.co_change_history_max_commits, MAX_REPLAY_COMMITS),
+    )
     ordered = await asyncio.to_thread(lambda: replay.oldest_first(history.parse_log(raw)))
     max_files = settings.co_change_max_files_per_commit
 
     asking = asking_commits(ordered, max_files=max_files)
     existing = await shortlist.current_files(repo_full_name)
     code_map = await _code_maps(repo_full_name, ordered, asking, existing)
-    fitted = await asyncio.to_thread(fit, ordered, code_map, max_files=max_files)
+    current = await _current(repo_full_name)
+    fitted = await fit_isolated(ordered, code_map, max_files=max_files, current=current)
     if fitted is None:
+        # noted, so the next index doesn't replay the history again until more commits come
+        checked = {"checked_at": utcnow(), "history_commits": history_commits}
+        if current is None:  # nothing usable on these facts: the rules
+            checked |= {"status": RankingModelStatus.REJECTED, "fact_names": list(FACT_NAMES)}
+        await mongo.ranking_models().update_one(
+            {"_id": repo_full_name},
+            {"$set": checked, "$unset": {"failed_at": "", **({} if current else {"model": ""})}},
+            upsert=True,
+        )
         return {"outcome": "too_few_questions"}
 
+    # the current model is scored only if it loaded; one that didn't is replaced
+    keep_current = CURRENT in fitted.recall and fitted.recall[CURRENT] > fitted.recall[MODEL]
+    best = fitted.recall[CURRENT if keep_current else MODEL]
     rules_best = max(fitted.recall[name] for name in evaluation.BASELINES)
-    status = RankingModelStatus.ACTIVE if fitted.recall["model"] >= rules_best + MIN_GAIN else RankingModelStatus.REJECTED
-    await mongo.ranking_models().replace_one({"_id": repo_full_name}, {
-        "_id": repo_full_name,
+    status = RankingModelStatus.ACTIVE if best >= rules_best + MIN_GAIN else RankingModelStatus.REJECTED
+    record = {
         "status": status,
-        # kept when rejected too: Phase 6 compares against it, and it's small
-        "model": fitted.model,
         "fact_names": list(FACT_NAMES),
-        "commit": tip,
-        "trained_at": utcnow(),
+        "checked_at": utcnow(),
+        "history_commits": history_commits,
         "recall": fitted.recall,
-        "train_rows": fitted.train_rows,
         "test_questions": fitted.test_questions,
-    }, upsert=True)
-    _loaded.pop(repo_full_name, None)
-    return {"outcome": "trained", "status": status, "test_questions": fitted.test_questions,
+    }
+    if not keep_current:
+        # kept when rejected too: the next retrain competes against it, and it's small
+        record |= {"model": fitted.model, "commit": tip, "trained_at": utcnow(), "train_rows": fitted.train_rows}
+    await mongo.ranking_models().update_one(
+        {"_id": repo_full_name}, {"$set": record, "$unset": {"failed_at": ""}}, upsert=True,
+    )
+    if not keep_current:
+        _loaded.pop(repo_full_name, None)
+    return {"outcome": "kept_current" if keep_current else "trained", "status": status,
+            "test_questions": fitted.test_questions,
             **{f"recall_{name.replace(' ', '_')}": round(value, 3) for name, value in fitted.recall.items()}}
 
 
+async def _current(repo_full_name: str) -> str | None:
+    """The repo's stored model (as text) if it's on the current facts, to compete with a new one."""
+    record = await mongo.ranking_models().find_one({"_id": repo_full_name}, {"model": 1, "fact_names": 1})
+    if not record or not record.get("model") or record.get("fact_names") != list(FACT_NAMES):
+        return None
+    return record["model"]
+
+
+async def fit_isolated(
+    ordered: list[tuple[history.Commit, list[str]]],
+    code_map: Mapping[str, Mapping[str, tuple[int, int]]],
+    *,
+    max_files: int,
+    current: str | None,
+) -> Fitted | None:
+    """`fit` in a worker process of its own, at low priority and capped in memory and CPU time.
+
+    "spawn": the worker mustn't inherit the API's event loop or open database sockets.
+    """
+    pool = ProcessPoolExecutor(
+        max_workers=1, mp_context=get_context("spawn"),
+        initializer=_init_trainer, initargs=(TRAIN_MEMORY_MB, TRAIN_CPU_SECONDS),
+    )
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, functools.partial(_fit_from_text, ordered, code_map, max_files=max_files, current=current),
+        )
+    finally:
+        await asyncio.to_thread(pool.shutdown)
+
+
+def _init_trainer(memory_mb: int, cpu_seconds: int) -> None:
+    os.environ["OMP_NUM_THREADS"] = "1"  # before LightGBM loads: one core, few thread stacks
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    if resource is None:
+        return
+    for limit, value in ((resource.RLIMIT_AS, memory_mb * 1024 * 1024), (resource.RLIMIT_CPU, cpu_seconds)):
+        try:
+            _soft, hard = resource.getrlimit(limit)
+            resource.setrlimit(limit, (value if hard == resource.RLIM_INFINITY else min(value, hard), hard))
+        except (ValueError, OSError):  # not supported on this platform
+            logger.info("trainer_limit_unavailable", limit=limit)
+
+
+def _fit_from_text(ordered, code_map, *, max_files: int, current: str | None) -> Fitted | None:
+    """In the worker: load the current model, if it loads, and fit."""
+    booster = None
+    if current:
+        try:
+            booster = _booster(current)
+        except Exception:
+            logger.warning("ranking_model_unreadable")
+    return fit(ordered, code_map, max_files=max_files, current=booster)
+
+
+def _booster(text: str):
+    return _lightgbm().Booster(model_str=text)
+
+
 def asking_commits(ordered: Sequence[tuple[history.Commit, list[str]]], *, max_files: int) -> list[int]:
-    """The indexes (oldest first) of the commits that ask questions: the newest `MAX_QUESTION_COMMITS` that can."""
-    return [index for index, (_, paths) in enumerate(ordered) if 2 <= len(paths) <= max_files][-MAX_QUESTION_COMMITS:]
+    """The indexes (oldest first) of the commits that ask questions.
+
+    The newest that can, up to `MAX_QUESTION_COMMITS` commits and `MAX_QUESTIONS` questions.
+    """
+    picked: list[int] = []
+    questions = 0
+    for index in range(len(ordered) - 1, -1, -1):
+        paths = ordered[index][1]
+        if not 2 <= len(paths) <= max_files:
+            continue
+        if len(picked) == MAX_QUESTION_COMMITS or questions + len(paths) > MAX_QUESTIONS:
+            break
+        picked.append(index)
+        questions += len(paths)
+    return picked[::-1]
 
 
 def fit(
@@ -157,8 +294,12 @@ def fit(
     max_files: int,
     test_share: float = TEST_SHARE,
     params: Mapping | None = None,
+    current=None,
 ) -> Fitted | None:
-    """Train on the questions before the newest `test_share` of asking commits and score on those; None if too few."""
+    """Train on the questions before the newest `test_share` of asking commits and score on those; None if too few.
+
+    With `current` (the repo's model now) it's scored on the same questions, as `CURRENT`.
+    """
     lightgbm = _lightgbm()
     import numpy
 
@@ -170,7 +311,8 @@ def fit(
     chunks: deque[tuple] = deque()
     rows = 0
     booster = None
-    scores = {name: [0, 0] for name in ("model", *evaluation.BASELINES)}  # found, possible
+    names = (MODEL, *evaluation.BASELINES, *((CURRENT,) if current is not None else ()))
+    scores = {name: [0, 0] for name in names}  # found, possible
     tested = 0
     for question in replay.questions(ordered, code_map=code_map, similar={}, max_files=max_files, warmup=asking[0]):
         if question.commit_index < cut:
@@ -195,7 +337,10 @@ def fit(
         tested += 1
         possible = min(evaluation.TOP, len(question.actual))
         orders = {name: order(question) for name, order in evaluation.BASELINES.items()}
-        orders["model"] = _order(booster, numpy.asarray(question.facts, dtype=numpy.float32)) if question.candidates else []
+        asked = numpy.asarray(question.facts, dtype=numpy.float32)
+        for name, scorer in ((MODEL, booster), (CURRENT, current)):
+            if scorer is not None:
+                orders[name] = _order(scorer, asked) if question.candidates else []
         for name, order in orders.items():
             scores[name][0] += sum(question.labels[index] for index in list(order)[:evaluation.TOP])
             scores[name][1] += possible
@@ -240,7 +385,7 @@ async def active(repo_full_name: str):
     text = (await mongo.ranking_models().find_one({"_id": repo_full_name}, {"model": 1}) or {}).get("model")
     if not text:
         return None
-    booster = await asyncio.to_thread(lambda: _lightgbm().Booster(model_str=text))
+    booster = await asyncio.to_thread(_booster, text)
     if len(_loaded) >= MAX_LOADED:
         _loaded.clear()
     _loaded[repo_full_name] = (record["trained_at"], booster)

@@ -53,6 +53,26 @@ def test_a_delete_and_an_unrelated_add_are_not_a_rename():
     assert commit.paths == {"gone.py", "fresh.py"}
 
 
+def test_moving_empty_files_is_not_a_rename():
+    """Every empty file has one blob id; moving `__init__.py`s must not force a recount of the whole history."""
+    empty = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    raw = _commit("c1", 100, [_entry("D", "old/__init__.py", old=empty), _entry("A", "new/__init__.py", new=empty)])
+
+    [commit] = history.parse_log(raw)
+
+    assert commit.renames == ()
+    assert commit.paths == {"old/__init__.py", "new/__init__.py"}
+
+
+def test_identical_files_moved_together_are_not_guessed_at():
+    raw = _commit("c1", 100, [_entry("D", "a/x.json", old=_blob(5)), _entry("D", "b/x.json", old=_blob(5)),
+                              _entry("A", "c/x.json", new=_blob(5)), _entry("A", "d/x.json", new=_blob(5))])
+
+    [commit] = history.parse_log(raw)
+
+    assert commit.renames == ()
+
+
 def test_commits_without_a_parent_are_left_out():
     """The first commit, or where a shortened history starts, shows every file as added."""
     raw = _commit("root", 50, [_entry("A", "a.py", new=_blob(1))], parents="") + _commit(

@@ -4,6 +4,8 @@ The caller has already authorised the repository (see `require_connected_repo`);
 read below is scoped to it.
 """
 
+from datetime import datetime
+
 import structlog
 
 from app.blast_radius import model, ranking, repository, service
@@ -29,8 +31,11 @@ async def blast_radius(repo: dict, path: str, *, limit: int) -> dict:
     candidates = await shortlist(repo_full_name, path, existing=existing)
     changes = await mongo.file_changes().find_one({"repo": repo_full_name, "path": path}, {"count": 1, "last_at": 1})
     changed_history = FileHistory(changes["count"], changes.get("last_at")) if changes else FileHistory()
-    method, ranked = await _rank(repo_full_name, path, candidates, changed_history, limit=limit)
     state = await repository.state(repo_full_name) or {}
+    # "how long since" is measured from the newest counted commit, as the model learnt it (each
+    # question from its own commit's time), so a repo quiet for a while doesn't look stale to it
+    now = state.get("last_commit_at") or utcnow()
+    method, ranked = await _rank(repo_full_name, path, candidates, changed_history, now=now, limit=limit)
     return {
         "repo_full_name": repo_full_name,
         "path": path,
@@ -43,7 +48,8 @@ async def blast_radius(repo: dict, path: str, *, limit: int) -> dict:
 
 
 async def _rank(
-    repo_full_name: str, path: str, candidates: list[Candidate], changed_history: FileHistory, *, limit: int,
+    repo_full_name: str, path: str, candidates: list[Candidate], changed_history: FileHistory, *,
+    now: datetime, limit: int,
 ) -> tuple[BlastRadiusMethod, list[ranking.Ranked]]:
     """By the repo's model where it has one in use, else (or should the model fail) by the plain rules."""
     try:
@@ -52,7 +58,7 @@ async def _rank(
             histories = await _histories(repo_full_name, [candidate.path for candidate in candidates])
             return BlastRadiusMethod.MODEL, model.rank(
                 booster, path, candidates, changed_history=changed_history, histories=histories,
-                now=utcnow(), limit=limit,
+                now=now, limit=limit,
             )
     except Exception:
         logger.exception("blast_radius_model_failed", repo=repo_full_name)

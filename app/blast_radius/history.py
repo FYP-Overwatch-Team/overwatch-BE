@@ -13,7 +13,7 @@ the same commit with the same blob id is the same file under a new name. Git's o
 rename detection would compare contents, which a history copy without contents can't.
 """
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,6 +21,9 @@ from datetime import UTC, datetime
 COMMIT_MARK = "\x01"
 # a blob id of all zeros: the side of an add or delete where the file doesn't exist
 _MISSING_BLOB = frozenset({"0" * 40, "0" * 64})
+#: every empty file (an `__init__.py`, a `.gitkeep`) has this blob, so one moving says nothing of a rename
+_EMPTY_BLOB = frozenset({"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                         "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"})
 
 
 @dataclass(frozen=True)
@@ -62,8 +65,8 @@ def _parse_commit(chunk: str) -> Commit | None:
         return None
     sha, timestamp = words[0], words[1]
     fields = body.lstrip("\n").split("\0")
-    deleted: dict[str, str] = {}  # blob id → path
-    added: dict[str, str] = {}
+    deleted: dict[str, list[str]] = defaultdict(list)  # blob id → paths
+    added: dict[str, list[str]] = defaultdict(list)
     paths: set[str] = set()
     for meta, path in zip(fields[0::2], fields[1::2]):
         parts = meta.lstrip(":").split()
@@ -71,12 +74,16 @@ def _parse_commit(chunk: str) -> Commit | None:
             continue
         old_blob, new_blob, status = parts[2], parts[3], parts[4]
         if status == "D":
-            deleted.setdefault(old_blob, path)
+            deleted[old_blob].append(path)
         elif status == "A" and new_blob not in _MISSING_BLOB:
-            added.setdefault(new_blob, path)
+            added[new_blob].append(path)
         paths.add(path)
 
-    renames = tuple((old, added[blob]) for blob, old in deleted.items() if blob in added)
+    # a rename is one file gone and one come with the same contents; two copies, or empty files, could be anything
+    renames = tuple(
+        (gone[0], added[blob][0]) for blob, gone in deleted.items()
+        if blob not in _EMPTY_BLOB and len(gone) == 1 and len(added.get(blob, ())) == 1
+    )
     # a renamed file counts once, under its new name
     paths -= {old for old, _ in renames}
     return Commit(sha=sha, at=datetime.fromtimestamp(int(timestamp), UTC), paths=frozenset(paths), renames=renames)

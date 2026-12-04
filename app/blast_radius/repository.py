@@ -3,7 +3,8 @@
 Every write is an atomic `$inc`/`$max` upsert on the natural key, so counts never go
 through a read-modify-write. A batch applied twice would double-count, which is what
 the `counting` status guards: it's set before a batch and cleared after, and a run
-that finds it still set recounts the repo from scratch.
+that finds it still set recounts the repo from scratch, unless the run holding it
+showed signs of life lately (`heartbeat`): then it's left to finish.
 """
 
 from datetime import datetime
@@ -17,29 +18,44 @@ from app.db import mongo
 
 # writes per bulk request; also how far over the pair limit one batch can go
 WRITE_CHUNK = 1000
+# how full (of the pair limit) a repo is before its weak, old pairs are pruned
+PRUNE_WHEN_FULL = 0.9
 
 
 async def state(repo: str) -> dict | None:
     return await mongo.co_change_state().find_one({"_id": repo})
 
 
-async def start_counting(repo: str, *, target: str) -> None:
+async def start_counting(repo: str, *, target: str, run: str) -> None:
+    """Mark the repo as being counted by `run`, which then keeps `updated_at` fresh with `heartbeat`."""
     await mongo.co_change_state().update_one(
         {"_id": repo},
-        {"$set": {"status": CoChangeStatus.COUNTING, "target": target, "updated_at": utcnow()}},
+        {"$set": {"status": CoChangeStatus.COUNTING, "target": target, "run": run, "updated_at": utcnow()}},
         upsert=True,
     )
 
 
-async def finish_counting(repo: str, *, commit: str, commits: int, skipped_large: int) -> None:
-    await mongo.co_change_state().update_one(
-        {"_id": repo},
+async def heartbeat(repo: str, run: str) -> bool:
+    """Show `run` is still counting; False when another run took the repo over (or cleared it), so this one stops."""
+    result = await mongo.co_change_state().update_one({"_id": repo, "run": run}, {"$set": {"updated_at": utcnow()}})
+    return result.matched_count == 1
+
+
+async def finish_counting(
+    repo: str, *, run: str, commit: str, commits: int, skipped_large: int, last_commit_at: datetime | None,
+) -> bool:
+    """Mark `run`'s count done; False (and nothing changed) if another run took over meanwhile."""
+    fields = {"status": CoChangeStatus.READY, "commit": commit, "updated_at": utcnow()}
+    result = await mongo.co_change_state().update_one(
+        {"_id": repo, "run": run},
         {
-            "$set": {"status": CoChangeStatus.READY, "commit": commit, "updated_at": utcnow()},
-            "$unset": {"target": ""},
+            "$set": fields,
+            "$unset": {"target": "", "run": ""},
             "$inc": {"commits": commits, "skipped_large": skipped_large},
+            **({"$max": {"last_commit_at": last_commit_at}} if last_commit_at else {}),
         },
     )
+    return result.matched_count == 1
 
 
 async def clear(repo: str) -> None:
@@ -77,6 +93,18 @@ async def add(repo: str, counts: Tally, *, pair_limit: int) -> int:
         else:
             dropped += len(chunk) - (result.matched_count if result else 0)
     return dropped
+
+
+async def prune(repo: str, *, pair_limit: int, before: datetime) -> int:
+    """Make room in a nearly full repo: forget the pairs that changed together once, last before `before`.
+
+    Returns how many went. A pair that comes back starts counting again; one that changed
+    together twice or more, or lately, is never pruned.
+    """
+    if await mongo.co_changes().count_documents({"repo": repo}) < pair_limit * PRUNE_WHEN_FULL:
+        return 0
+    result = await mongo.co_changes().delete_many({"repo": repo, "count": {"$lte": 1}, "last_at": {"$lt": before}})
+    return result.deleted_count
 
 
 def _pair_update(repo: str, pair: tuple[str, str], count: int, last_at: datetime, upsert: bool) -> UpdateOne:

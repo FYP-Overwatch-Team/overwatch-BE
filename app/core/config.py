@@ -136,9 +136,14 @@ class Settings(BaseSettings):
     co_change_history_max_commits: int = 3000
     co_change_max_files_per_commit: int = 50
     co_change_pair_limit: int = 50_000
+    # once a repo nears its pair limit, pairs that changed together only once and not for this many days are
+    # forgotten, so files new to the repo still find room
+    co_change_prune_after_days: int = 180
     # a repo with at least this many counted commits gets a ranking model trained on its own history,
     # used only where it beats the plain rules on the repo's newest commits
     blast_radius_model_min_commits: int = 200
+    # a repo's model is retrained after this many more counted commits; the new one replaces it only if it does better
+    blast_radius_model_retrain_commits: int = 100
     # A parse lock older than this is assumed to belong to a crashed run and
     # can be reclaimed, so a restart mid-parse cannot wedge a repository.
     parse_lock_stale_minutes: int = 15

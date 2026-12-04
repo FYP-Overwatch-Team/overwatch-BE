@@ -11,7 +11,9 @@ renamed file's past counts sit under its old name).
 """
 
 import asyncio
+from datetime import timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import structlog
 
@@ -19,6 +21,7 @@ from app.blast_radius import history, repository
 from app.core.config import get_settings
 from app.core.constants import CoChangeStatus
 from app.core.repo_identity import checkout_dir
+from app.core.time import utcnow
 from app.db import mongo
 from app.github import checkout
 from app.integrations import git_cli
@@ -26,6 +29,9 @@ from app.integrations import git_cli
 logger = structlog.get_logger("app.blast_radius")
 
 HISTORY_DIR = "_history"
+# a count that hasn't shown signs of life for this long died with its process; a batch usually takes
+# seconds, but one of 200 wide commits on a slow link can write a few hundred thousand pairs
+COUNTING_STALE = timedelta(minutes=15)
 # commits counted per batch: bounds the pairs held in memory before they go to Mongo
 BATCH_COMMITS = 200
 
@@ -46,6 +52,9 @@ async def update(repo_full_name: str, token: str) -> dict:
     tip = await git_cli.current_commit(dest)
 
     stored = await repository.state(repo_full_name)
+    if (stored and stored.get("status") == CoChangeStatus.COUNTING
+            and stored.get("updated_at") and stored["updated_at"] > utcnow() - COUNTING_STALE):
+        return {"outcome": "busy"}  # another run is counting it now; commits past its tip come with the next index
     since = await _counted_until(dest, stored, tip)
     if since == tip:
         return {"outcome": "up_to_date"}
@@ -58,13 +67,25 @@ async def update(repo_full_name: str, token: str) -> dict:
         raw = await git_cli.history_log(dest, tip, max_commits=settings.co_change_history_max_commits)
         commits = await asyncio.to_thread(history.parse_log, raw)
 
+    pruned = 0
     if since is None:
         await repository.clear(repo_full_name)
-    await repository.start_counting(repo_full_name, target=tip)
-    counted, skipped, dropped = await _count(repo_full_name, commits)
-    await repository.finish_counting(repo_full_name, commit=tip, commits=counted, skipped_large=skipped)
+    else:
+        pruned = await repository.prune(
+            repo_full_name, pair_limit=settings.co_change_pair_limit,
+            before=utcnow() - timedelta(days=settings.co_change_prune_after_days),
+        )
+    run = uuid4().hex
+    await repository.start_counting(repo_full_name, target=tip, run=run)
+    counted, skipped, dropped = await _count(repo_full_name, commits, run=run)
+    finished = counted is not None and await repository.finish_counting(
+        repo_full_name, run=run, commit=tip, commits=counted, skipped_large=skipped,
+        last_commit_at=max((commit.at for commit in commits), default=None),
+    )
+    if not finished:
+        return {"outcome": "taken_over"}
     return {"outcome": "recounted" if since is None else "caught_up", "commits": counted,
-            "skipped_large": skipped, "pairs_not_kept": dropped}
+            "skipped_large": skipped, "pairs_pruned": pruned, "pairs_not_kept": dropped}
 
 
 async def current_files(repo_full_name: str) -> set[str] | None:
@@ -109,12 +130,14 @@ async def _counted_until(dest: Path, stored: dict | None, tip: str) -> str | Non
     return None
 
 
-async def _count(repo_full_name: str, commits: list[history.Commit]) -> tuple[int, int, int]:
-    """Tally `commits` (newest first) in batches and add each to the stored counts."""
+async def _count(repo_full_name: str, commits: list[history.Commit], *, run: str) -> tuple[int | None, int, int]:
+    """Tally `commits` (newest first) in batches and add each to the stored counts; None counted if taken over."""
     settings = get_settings()
     names: dict[str, str] = {}
     counted = skipped = dropped = 0
     for start in range(0, len(commits), BATCH_COMMITS):
+        if not await repository.heartbeat(repo_full_name, run):
+            return None, skipped, dropped  # another run cleared or took the repo over: stop adding to its counts
         batch = commits[start:start + BATCH_COMMITS]
         tally = await asyncio.to_thread(
             history.tally, batch, max_files=settings.co_change_max_files_per_commit, names=names,

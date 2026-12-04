@@ -123,6 +123,7 @@ async def _embed_code(repo: dict, version: str, *, include_symbols: bool) -> Non
 
 async def _count_co_changes(repo_full_name: str, token: str) -> None:
     """Count which files changed together; the graph is already written, so failing here never fails the index."""
+    await _refresh_claim(repo_full_name)
     try:
         outcome = await blast_radius.update(repo_full_name, token)
     except Exception:
@@ -139,6 +140,7 @@ async def _count_co_changes(repo_full_name: str, token: str) -> None:
 
 async def _train_ranking_model(repo_full_name: str) -> None:
     """Train the repo's blast-radius ranking model when it's due; failing leaves the repo on the plain rules."""
+    await _refresh_claim(repo_full_name)
     try:
         outcome = await ranking_model.train_if_due(repo_full_name)
     except Exception:
@@ -165,6 +167,11 @@ async def _claim(repo_full_name: str) -> bool:
         return False
     await repository.update_all(repo_full_name, {"parse_status": JobStatus.IN_PROGRESS, "parse_started_at": now})
     return True
+
+
+async def _refresh_claim(repo_full_name: str) -> None:
+    """Restart the lock's clock before a long stage, so a run past `parse_lock_stale_minutes` isn't taken for dead."""
+    await mongo.index_locks().update_one({"_id": repo_full_name}, {"$set": {"started_at": utcnow()}})
 
 
 async def _release(repo_full_name: str, status: str, error: str | None = None) -> None:
