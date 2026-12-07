@@ -14,6 +14,7 @@ import asyncio
 from datetime import timedelta
 
 import structlog
+from neo4j.exceptions import ServiceUnavailable, SessionExpired
 from pymongo.errors import DuplicateKeyError
 
 from app.connectors import doc_sync, registry, repository as connectors, sync
@@ -36,6 +37,9 @@ logger = structlog.get_logger("app.jobs")
 
 # follow-up syncs one lock holder drains before releasing, so a push storm can't pin a worker
 MAX_FOLLOW_UP_SYNCS = 3
+
+#: stored in place of the driver's text, which names the database host and tells a member nothing (the log keeps it)
+GRAPH_UNREACHABLE = "Couldn't reach the graph database. Try again in a few minutes."
 
 
 async def run_index(repo_full_name: str, *, full: bool = False) -> None:
@@ -62,7 +66,14 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
         await _release(repo_full_name, JobStatus.DONE)
     except Exception as exc:
         logger.exception("index_failed", repo=repo_full_name)
-        await _release(repo_full_name, JobStatus.FAILED, error=str(exc))
+        await _release(repo_full_name, JobStatus.FAILED, error=_failure_message(exc))
+
+
+def _failure_message(exc: Exception) -> str:
+    """What a failed index shows members: a plain line when the graph database is down, else the error itself."""
+    if isinstance(exc, (ServiceUnavailable, SessionExpired)):
+        return GRAPH_UNREACHABLE
+    return str(exc)
 
 
 async def _index(repo_full_name: str, *, full: bool) -> None:

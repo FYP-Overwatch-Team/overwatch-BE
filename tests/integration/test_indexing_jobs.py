@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from neo4j.exceptions import ServiceUnavailable
 
 from app.core.time import utcnow
 from app.db import mongo
@@ -178,6 +179,26 @@ async def test_failure_releases_the_lock_and_records_the_error(monkeypatch):
     doc = await _repo_doc()
     assert doc["parse_status"] == "failed"
     assert "clone exploded" in doc["parse_error"]
+    assert doc["parse_started_at"] is None
+
+
+async def test_an_unreachable_graph_database_records_a_plain_error(monkeypatch):
+    """The driver's text names the database host (and means nothing to a member); the log keeps it."""
+    await _insert_repo()
+
+    async def failing(repo_full_name, *, full):
+        raise ServiceUnavailable(
+            "Failed to DNS resolve address abc123.databases.neo4j.io:7687: [Errno -2] Name or service not known"
+        )
+
+    monkeypatch.setattr(jobs, "_index", failing)
+
+    await jobs.run_index(REPO, full=True)
+
+    doc = await _repo_doc()
+    assert doc["parse_status"] == "failed"
+    assert doc["parse_error"] == jobs.GRAPH_UNREACHABLE
+    assert "neo4j.io" not in doc["parse_error"]
     assert doc["parse_started_at"] is None
 
 
