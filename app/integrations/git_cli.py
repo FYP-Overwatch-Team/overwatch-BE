@@ -155,6 +155,10 @@ async def run(
         await process.wait()
         logger.warning("git_command_timeout", command=args[0], timeout_seconds=timeout)
         raise GitCommandError(args[0], -1, f"timed out after {timeout}s") from None
+    except asyncio.CancelledError:
+        # the index was cancelled: git would otherwise carry on downloading with nobody waiting
+        _kill_process_group(process)
+        raise
 
     if process.returncode != 0:
         detail = scrub(stderr.decode("utf-8", errors="replace").strip(), token)

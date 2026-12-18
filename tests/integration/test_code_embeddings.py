@@ -275,7 +275,7 @@ async def test_purging_a_repository_drops_its_vectors(root, fake_embedder, monke
         return None
 
     monkeypatch.setattr(github_checkout, "remove", remove)
-    await github_service._purge(REPO)
+    await github_service.purge(REPO)
 
     assert await mongo.embeddings().count_documents({"repo": REPO}) == 0
 

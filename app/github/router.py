@@ -43,6 +43,12 @@ async def reindex_repo(
     return repo
 
 
+@router.post("/repos/{owner}/{name}/index/cancel", status_code=202)
+async def cancel_index(owner: str, name: str, member: dict = Depends(workspace_member())) -> ConnectedRepo:
+    """Stop the running index: any member may, as any member may start one. It stops within seconds."""
+    return await service.cancel_index(member["workspace_id"], f"{owner}/{name}")
+
+
 @router.delete("/repos/{owner}/{name}")
 async def disconnect_repo(owner: str, name: str, member: dict = Depends(workspace_member(Role.ADMIN))) -> None:
     await service.disconnect(member["workspace_id"], f"{owner}/{name}")

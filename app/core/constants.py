@@ -96,6 +96,26 @@ class RankingModelStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class IndexStage(StrEnum):
+    """The step a running repository index is on, shown to members while it runs."""
+
+    DOWNLOADING = "downloading"  # cloning or fetching the code from GitHub
+    READING = "reading"  # parsing the files
+    SAVING = "saving"  # writing the graph
+    CLEANING = "cleaning"  # removing what a full rebuild no longer has
+    EMBEDDING = "embedding"  # making the code findable by meaning
+    HISTORY = "history"  # counting which files changed together (blast radius)
+    TRAINING = "training"  # training the repo's blast-radius model, when it's due
+
+
+class SlowService(StrEnum):
+    """An outside service a running index is waiting on for longer than usual."""
+
+    GITHUB = "github"
+    GRAPH_DATABASE = "graph_database"
+    EMBEDDINGS = "embeddings"
+
+
 class StatusCategory(StrEnum):
     """A board column."""
 

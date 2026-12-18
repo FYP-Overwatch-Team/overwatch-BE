@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from neo4j import AsyncGraphDatabase, NotificationDisabledClassification
+from neo4j import AsyncGraphDatabase, NotificationDisabledClassification, unit_of_work
 
 from app.core.config import get_settings
 
@@ -26,7 +26,9 @@ class Neo4jStore:
             # labels and relationship types come from the enums, and a graph needn't hold every one yet (a
             # Python repo has no RENDERS): Neo4j's "type does not exist" warnings would be log noise per query
             notifications_disabled_classifications=[NotificationDisabledClassification.UNRECOGNIZED],
+            liveness_check_timeout=settings.neo4j_liveness_check_seconds,
         )
+        self._write_timeout = settings.neo4j_write_timeout_seconds
 
     async def run(self, query: str, **params: Any) -> list[dict]:
         async with self._driver.session() as session:
@@ -42,6 +44,9 @@ class Neo4jStore:
         """
         async with self._driver.session() as session:
 
+            # The database enforces this, so it holds even when we can't: a write whose connection dropped is
+            # cancelled and undone there, freeing its locks for the driver's retry instead of blocking it forever.
+            @unit_of_work(timeout=self._write_timeout)
             async def work(tx):
                 for query, params in statements:
                     await tx.run(query, **params)

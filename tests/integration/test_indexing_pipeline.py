@@ -4,6 +4,9 @@ from pathlib import Path
 
 import pytest
 
+from app.core.constants import IndexStage
+from app.knowledge_graph.progress import IndexProgress
+
 from app.knowledge_graph.pipeline import IndexingPipeline
 from app.services.facts_repository import InMemoryFactsStore
 from app.db.knowledge_graph_store import InMemoryKnowledgeGraphStore
@@ -167,10 +170,10 @@ async def test_facts_are_not_cached_when_the_graph_write_fails(pipeline, checkou
     """Otherwise the next sync would believe the work was already applied."""
     runner, facts, graph = pipeline
 
-    async def failing_apply(_delta):
+    async def failing_write(_delta, _progress=None):
         raise RuntimeError("neo4j unavailable")
 
-    graph.apply = failing_apply
+    graph.apply = graph.replace = failing_write  # a full index replaces, a sync applies
 
     with pytest.raises(RuntimeError):
         await runner.index(REPO, checkout, "sha-1", full=True)
@@ -198,3 +201,31 @@ async def test_stats_record_resolution_coverage(pipeline, checkout):
     resolution = result.stats["resolution"]
     assert resolution["internal_import_resolution"] == 1.0  # every @/ import resolved
     assert result.as_stats_document()["version"] == "sha-1"
+
+
+async def test_a_full_index_never_empties_the_graph_first(pipeline, checkout):
+    """Emptied first, a rebuild that stopped part way would leave the diagram with holes until the next one."""
+    runner, _, graph = pipeline
+
+    async def no_emptying(_repo):
+        raise AssertionError("a full index must replace the graph, not empty it")
+
+    graph.delete_repository = no_emptying
+
+    await runner.index(REPO, checkout, "sha-1", full=True)
+    result = await runner.index(REPO, checkout, "sha-2", full=True)
+
+    assert result.files_indexed > 0
+
+
+async def test_an_index_reports_each_step(pipeline, checkout):
+    runner, _, _ = pipeline
+    progress = IndexProgress()
+    seen: list = []
+    start = progress.start
+    progress.start = lambda stage, total=None: (seen.append(stage), start(stage, total))
+
+    await runner.index(REPO, checkout, "sha-1", full=True, progress=progress)
+
+    assert list(dict.fromkeys(seen)) == [IndexStage.READING, IndexStage.SAVING, IndexStage.CLEANING]
+    assert progress.graph_touched

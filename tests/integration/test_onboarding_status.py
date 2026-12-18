@@ -49,7 +49,7 @@ async def test_full_setup_reports_repos_and_project(client):
 
     assert body["github"]["repos"] == [{
         "repo_full_name": "octocat/hello-world", "graph_stats": None, "parse_status": "in_progress",
-        "parse_error": None, "access_status": "active",
+        "parse_error": None, "access_status": "active", "progress": None, "index_cancelled": False,
     }]
     assert body["jira"] == {
         "connected": True, "needs_reauth": False,

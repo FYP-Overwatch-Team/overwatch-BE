@@ -32,7 +32,7 @@ class StandIn:
 
 def fits(result, competing: list | None = None):
     """A stand-in for `model.fit_isolated` returning `result`, noting the current model it was sent."""
-    async def fit_isolated(_ordered, _code_map, *, max_files, current, similar=None, keep_alive=None):
+    async def fit_isolated(_ordered, _code_map, *, max_files, current, similar=None):
         if competing is not None:
             competing.append(current)
         return result
@@ -216,7 +216,7 @@ async def test_training_is_given_the_code_alike_and_notes_the_vectors_it_had(
     ])
     given = []
 
-    async def fit_isolated(_ordered, _code_map, *, max_files, current, similar=None, keep_alive=None):
+    async def fit_isolated(_ordered, _code_map, *, max_files, current, similar=None):
         given.append(similar)
         return fitted_with({"model": 0.45, "history first": 0.40, "code first": 0.30})
 

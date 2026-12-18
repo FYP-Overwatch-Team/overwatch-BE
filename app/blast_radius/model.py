@@ -36,7 +36,7 @@ import os
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -102,11 +102,6 @@ PARAMS = {
 #: changed with this file nearly every time
 RISING_FACTS = ("co_changes", "together_share", "reverse_share", "found_by_history")
 PARAMS["monotone_constraints"] = [1 if name in RISING_FACTS else 0 for name in FACT_NAMES]
-#: how often a long training stage shows the index lock it's alive: every this many code maps, and seconds
-KEEP_ALIVE_EVERY = 50
-KEEP_ALIVE_SECONDS = 60
-
-KeepAlive = Callable[[], Awaitable[object]]
 ROUNDS = 200
 
 _loaded: dict[str, tuple[datetime, object]] = {}
@@ -140,7 +135,7 @@ class Fitted:
     ndcg: dict[str, float] = field(default_factory=dict)
 
 
-async def train_if_due(repo_full_name: str, *, keep_alive: KeepAlive | None = None) -> dict:
+async def train_if_due(repo_full_name: str) -> dict:
     """Train the repo's model when it's due: enough history, and new facts or enough new commits since the last try."""
     if not available():
         return {"outcome": "lightgbm_unavailable"}
@@ -159,7 +154,7 @@ async def train_if_due(repo_full_name: str, *, keep_alive: KeepAlive | None = No
                 and not more_vectors(stored.get("code_vectors", 0), vectors):
             return {"outcome": "up_to_date", "status": stored.get("status"), "new_commits": new}
     try:
-        return await train(repo_full_name, history_commits=seen, keep_alive=keep_alive)
+        return await train(repo_full_name, history_commits=seen)
     except Exception:
         # noted, so a failed run (Neo4j down, the worker stopped at its caps) isn't repeated on every push
         await mongo.ranking_models().update_one(
@@ -171,11 +166,10 @@ async def train_if_due(repo_full_name: str, *, keep_alive: KeepAlive | None = No
         raise
 
 
-async def train(repo_full_name: str, *, history_commits: int = 0, keep_alive: KeepAlive | None = None) -> dict:
+async def train(repo_full_name: str, *, history_commits: int = 0) -> dict:
     """Replay the repo's history, train and test a model, and keep the better of it and the current one.
 
     `history_commits` is how many commits the repo had seen (`seen_commits`), so the next retrain knows when it's due.
-    `keep_alive` is called now and then through the long stages, so the index lock isn't taken for abandoned.
     """
     settings = get_settings()
     dest = service.history_dir(repo_full_name)
@@ -189,12 +183,12 @@ async def train(repo_full_name: str, *, history_commits: int = 0, keep_alive: Ke
     asking = asking_commits(ordered, max_files=max_files)
     existing = await shortlist.current_files(repo_full_name)
     asked = _asked_files(ordered, asking, existing)
-    code_map = await _code_maps(repo_full_name, asked, keep_alive=keep_alive)
+    code_map = await _code_maps(repo_full_name, asked)
     vectors = await embeddings.count_code(repo_full_name)
     similar = await shortlist.similar_many(repo_full_name, asked)
     current = await _current(repo_full_name)
     fitted = await fit_isolated(
-        ordered, code_map, similar=similar, max_files=max_files, current=current, keep_alive=keep_alive,
+        ordered, code_map, similar=similar, max_files=max_files, current=current,
     )
     if fitted is None:
         # noted, so the next index doesn't replay the history again until more commits (or vectors) come
@@ -268,7 +262,6 @@ async def fit_isolated(
     max_files: int,
     current: str | None,
     similar: Mapping[str, Mapping[str, float]] | None = None,
-    keep_alive: KeepAlive | None = None,
 ) -> Fitted | None:
     """`fit` in a worker process of its own, at low priority and capped in memory and CPU time.
 
@@ -283,10 +276,7 @@ async def fit_isolated(
         pool, functools.partial(_fit_from_text, ordered, code_map, similar or {}, max_files=max_files, current=current),
     )
     try:
-        while not (await asyncio.wait({work}, timeout=KEEP_ALIVE_SECONDS))[0]:
-            if keep_alive is not None:
-                await keep_alive()
-        return work.result()
+        return await work
     except BaseException:
         work.cancel()
         pool.kill_workers()
@@ -432,16 +422,9 @@ def _asked_files(
     return [path for path, _ in changed.most_common(MAX_CODE_MAP_FILES)]
 
 
-async def _code_maps(
-    repo_full_name: str, paths: list[str], *, keep_alive: KeepAlive | None = None,
-) -> dict[str, dict[str, tuple[int, int]]]:
+async def _code_maps(repo_full_name: str, paths: list[str]) -> dict[str, dict[str, tuple[int, int]]]:
     """The code map of each of `paths`."""
-    maps: dict[str, dict[str, tuple[int, int]]] = {}
-    for count, path in enumerate(paths, start=1):
-        maps[path] = await shortlist.code_map(repo_full_name, path)
-        if keep_alive is not None and count % KEEP_ALIVE_EVERY == 0:
-            await keep_alive()
-    return maps
+    return {path: await shortlist.code_map(repo_full_name, path) for path in paths}
 
 
 # --- serving ----------------------------------------------------------------------------

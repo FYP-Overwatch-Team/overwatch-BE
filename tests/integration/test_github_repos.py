@@ -172,7 +172,73 @@ async def test_connected_repos_report_status(client, headers, record_jobs):
     assert repos == [{
         "repo_full_name": REPO, "default_branch": "main", "access_status": "active",
         "parse_status": "pending", "parse_error": None, "indexed_at": None, "graph_stats": None,
+        "progress": None, "index_cancelled": False,  # queued, not yet running: no progress to show
     }]
+
+
+async def _run_index_now(progress: dict | None = None) -> None:
+    """As a live run looks: in progress, its lock beating."""
+    now = utcnow()
+    await mongo.repos().update_many({"repo_full_name": REPO}, {"$set": {"parse_status": "in_progress"}})
+    await mongo.index_locks().insert_one({
+        "_id": REPO, "started_at": now - timedelta(seconds=75), "heartbeat_at": now, "run_id": "run-1",
+        "progress": progress,
+    })
+
+
+async def test_connected_repos_show_a_running_index_s_progress(client, headers, record_jobs):
+    await _connect(client, headers)
+    await _run_index_now({"stage": "saving", "done": 2400, "total": 3256, "slow": "graph_database"})
+
+    [repo] = (await client.get("/github/repos/connected", headers=headers)).json()["data"]
+
+    elapsed = repo["progress"].pop("elapsed_seconds")
+    assert 75 <= elapsed < 80  # by the server's clock
+    assert repo["progress"] == {
+        "stage": "saving", "done": 2400, "total": 3256, "slow": "graph_database", "cancel_requested": False,
+    }
+
+
+async def test_a_running_index_can_be_cancelled(client, headers, record_jobs):
+    await _connect(client, headers)
+    await _run_index_now()
+
+    resp = await client.post(f"/github/repos/{REPO}/index/cancel", headers=headers)
+
+    assert resp.status_code == 202
+    assert (await mongo.index_locks().find_one({"_id": REPO}))["cancel_requested_at"] is not None
+    [repo] = (await client.get("/github/repos/connected", headers=headers)).json()["data"]
+    assert repo["progress"]["cancel_requested"] is True
+
+
+async def test_cancelling_with_no_index_running_is_a_conflict(client, headers, record_jobs):
+    await _connect(client, headers)
+
+    resp = await client.post(f"/github/repos/{REPO}/index/cancel", headers=headers)
+
+    assert resp.status_code == 409
+    assert resp.json()["meta"]["error_code"] == "index_not_running"
+
+
+async def test_only_a_workspace_with_the_repo_can_cancel_its_index(client, headers, record_jobs):
+    """The index is shared, but a workspace that hasn't connected the repo can't touch it."""
+    await mongo.index_locks().insert_one({
+        "_id": REPO, "started_at": utcnow(), "heartbeat_at": utcnow(), "run_id": "run-1",
+    })
+
+    resp = await client.post(f"/github/repos/{REPO}/index/cancel", headers=headers)
+
+    assert resp.status_code == 404
+    assert (await mongo.index_locks().find_one({"_id": REPO})).get("cancel_requested_at") is None
+
+
+async def test_disconnecting_the_last_workspace_cancels_its_running_index(client, headers, record_jobs):
+    await _connect(client, headers)
+    await _run_index_now()
+
+    await client.delete(f"/github/repos/{REPO}", headers=headers)
+
+    assert (await mongo.index_locks().find_one({"_id": REPO}))["cancel_requested_at"] is not None
 
 
 async def test_a_failed_index_can_be_retried(client, headers, record_jobs):

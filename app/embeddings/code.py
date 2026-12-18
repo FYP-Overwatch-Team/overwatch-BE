@@ -16,7 +16,7 @@ import structlog
 from pymongo import DeleteMany, UpdateOne
 
 from app.core.config import get_settings
-from app.core.constants import SYSTEM_USER, EmbeddingKind, EmbedPurpose, UsageFeature
+from app.core.constants import SYSTEM_USER, EmbeddingKind, EmbedPurpose, IndexStage, SlowService, UsageFeature
 from app.core.time import utcnow
 from app.db import mongo
 from app.embeddings import service as embeddings
@@ -32,6 +32,7 @@ from app.knowledge_graph.facts import (
     Definition,
     FileFacts,
 )
+from app.knowledge_graph.progress import IndexProgress
 from app.knowledge_graph.redaction import redact
 from app.query.source import read_file
 from app.usage import service as usage
@@ -115,7 +116,7 @@ def symbol_text(path: str, definition: Definition, lines: list[str]) -> str:
 
 async def sync(
     repo_full_name: str, version: str, facts_by_path: Mapping[str, FileFacts], *, include_symbols: bool,
-    workspace_id: str,
+    workspace_id: str, progress: IndexProgress | None = None,
 ) -> dict[str, int]:
     """Bring the repository's vectors in line with its code at `version`; what it did, by count.
 
@@ -185,9 +186,12 @@ async def sync(
         await mongo.embeddings().bulk_write(same_text, ordered=False)
 
     on_usage = usage.recorder(workspace_id, SYSTEM_USER, UsageFeature.EMBEDDINGS)
+    progress = progress or IndexProgress()
+    progress.start(IndexStage.EMBEDDING, total=len(to_embed))
     for start in range(0, len(to_embed), BATCH_SIZE):
         chunk = to_embed[start:start + BATCH_SIZE]
-        vectors = await embedder.embed([text for _, text, _ in chunk], EmbedPurpose.DOCUMENT, on_usage=on_usage)
+        with progress.waiting_on(SlowService.EMBEDDINGS):
+            vectors = await embedder.embed([text for _, text, _ in chunk], EmbedPurpose.DOCUMENT, on_usage=on_usage)
         await mongo.embeddings().bulk_write([
             UpdateOne(
                 {**scope, "ref_id": candidate.ref_id},
@@ -199,6 +203,7 @@ async def sync(
             )
             for (candidate, _, current), vector in zip(chunk, vectors, strict=True)
         ], ordered=False)
+        progress.advance(len(chunk))
 
     if deferred or no_room:
         logger.info("code_embeddings_deferred", repo=repo_full_name, deferred=deferred, no_room=no_room)
