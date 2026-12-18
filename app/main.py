@@ -62,6 +62,16 @@ async def _tracker_sync_loop(interval_seconds: int) -> None:
         await asyncio.sleep(interval_seconds)
 
 
+async def _index_recovery_loop(interval_seconds: int) -> None:
+    """Restart indexes a restart or crash cut off: their lock stops beating, and nothing else would pick them up."""
+    while True:
+        try:
+            await jobs.recover_interrupted_indexes()
+        except Exception:
+            structlog.get_logger("app.jobs").exception("index_recovery_loop_error")
+        await asyncio.sleep(interval_seconds)
+
+
 async def _doc_sync_loop(interval_seconds: int) -> None:
     """Poll document sources (Confluence etc.) on their own shorter interval."""
     # a pass at once, so a restart doesn't leave spaces a whole interval behind
@@ -182,6 +192,7 @@ async def lifespan(app: FastAPI):
         _doc_sync_loop(get_settings().doc_sync_interval_seconds)
     )
     docs_task = asyncio.create_task(_docs_loop(get_settings().doc_push_interval_seconds))
+    index_recovery_task = asyncio.create_task(_index_recovery_loop(get_settings().index_recovery_interval_seconds))
     merge_task = asyncio.create_task(_merge_loop())
     slack_messages_task = asyncio.create_task(_slack_messages_loop())
     slack_decisions_task = asyncio.create_task(_slack_decisions_loop(get_settings().slack_decision_tick_seconds))
@@ -209,6 +220,7 @@ async def lifespan(app: FastAPI):
     sync_task.cancel()
     doc_sync_task.cancel()
     docs_task.cancel()
+    index_recovery_task.cancel()
     merge_task.cancel()
     mongo.close()
 

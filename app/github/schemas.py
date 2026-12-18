@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.core.constants import AccessStatus, JobStatus
+from app.core.constants import AccessStatus, IndexStage, JobStatus, SlowService
 from app.core.repo_identity import REPO_FULL_NAME_PATTERN
 
 
@@ -35,6 +35,17 @@ class AvailableRepo(BaseModel):
     connected: bool
 
 
+class IndexProgress(BaseModel):
+    """How far a running index has got. Only while one is running."""
+
+    stage: IndexStage | None = None  # None for the moment between starting and the first heartbeat
+    done: int = 0
+    total: int | None = None  # None when the step has no count, like downloading
+    slow: SlowService | None = None  # an outside service taking longer than usual
+    elapsed_seconds: int = 0
+    cancel_requested: bool = False
+
+
 class ConnectedRepo(BaseModel):
     repo_full_name: str
     default_branch: str
@@ -43,6 +54,9 @@ class ConnectedRepo(BaseModel):
     parse_error: str | None = None
     indexed_at: datetime | None = None
     graph_stats: dict[str, Any] | None = None
+    progress: IndexProgress | None = None
+    # the last index was cancelled: the graph is the one from before it (or there's none, on a first index)
+    index_cancelled: bool = False
 
 
 class WebhookResult(BaseModel):

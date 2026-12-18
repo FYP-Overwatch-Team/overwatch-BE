@@ -21,12 +21,15 @@ measurement showed the write — not parsing — is the slow stage.
 import asyncio
 from collections.abc import Sequence
 from typing import Any
+from uuid import uuid4
 
 import structlog
 from neo4j.exceptions import ClientError
 
+from app.core.constants import IndexStage, SlowService
 from app.db.neo4j_client import get_graph_store
 from app.knowledge_graph.build.ids import EXTERNAL_MODULE
+from app.knowledge_graph.progress import IndexProgress
 from app.knowledge_graph.build.model import (
     EdgeType,
     GraphDelta,
@@ -62,6 +65,8 @@ LEGACY_LABEL = "Service"
 #: Rows per statement. Large enough to amortise round trips, small enough that
 #: one transaction stays modest.
 WRITE_CHUNK = 1_000
+#: Nodes or edges removed per write when deleting whole sets (a sweep, a disconnect).
+DELETE_BATCH = 2_000
 
 #: Read caps. Every query is bounded so one request cannot pull a whole
 #: repository into memory, whatever the caller asks for.
@@ -278,24 +283,78 @@ class Neo4jKnowledgeGraphStore:
         for statement in SCHEMA_STATEMENTS:
             await self._store.run(statement)
 
-    async def apply(self, delta: GraphDelta) -> None:
+    async def apply(self, delta: GraphDelta, progress: IndexProgress | None = None) -> None:
         """Write a delta: upserts first, then deletions."""
         if delta.is_empty:
             return
 
         repo, version = delta.repo_full_name, delta.version
-        await self._upsert_nodes(repo, version, delta.upserted_nodes)
-        await self._upsert_edges(repo, version, delta.upserted_edges)
-        await self._delete_edges(repo, delta.deleted_edge_keys)
-        await self._delete_nodes(repo, delta.deleted_node_ids)
+        await self._upsert_nodes(repo, version, delta.upserted_nodes, progress)
+        await self._upsert_edges(repo, version, delta.upserted_edges, progress)
+        await self._delete_edges(repo, delta.deleted_edge_keys, progress)
+        await self._delete_nodes(repo, delta.deleted_node_ids, progress)
 
         logger.info("graph_delta_applied", repo=repo, version=version, **delta.summary())
 
-    async def delete_repository(self, repo_full_name: str) -> None:
-        """Remove a repository's graph, e.g. when it is disconnected."""
-        await self._store.run(
-            f"MATCH (n:{BASE_LABEL} {{repo: $repo}}) DETACH DELETE n", repo=repo_full_name,
+    async def replace(self, delta: GraphDelta, progress: IndexProgress | None = None) -> None:
+        """Make the repo's graph exactly the delta's upserts, without emptying it first.
+
+        Everything written is stamped with this rebuild's id and has its properties replaced whole; then
+        what wasn't stamped (gone since the last index) is swept away in batches. Until the sweep, the
+        old graph is all still there, so a rebuild that stops part way never leaves a hole in the diagram.
+        """
+        repo, version, build = delta.repo_full_name, delta.version, uuid4().hex
+        await self._upsert_nodes(repo, version, delta.upserted_nodes, progress, build=build)
+        await self._upsert_edges(repo, version, delta.upserted_edges, progress, build=build)
+        if progress is not None:
+            progress.start(IndexStage.CLEANING)
+        stale_edges = await self._delete_in_batches(
+            f"MATCH (:{BASE_LABEL} {{repo: $repo}})-[e]->() "
+            f"WHERE e.repo = $repo AND (e.build IS NULL OR e.build <> $build) "
+            f"RETURN elementId(e) AS id LIMIT $batch",
+            "UNWIND $ids AS id MATCH ()-[e]->() WHERE elementId(e) = id DELETE e",
+            {"repo": repo, "build": build}, progress,
         )
+        stale_nodes = await self._delete_in_batches(
+            f"MATCH (n:{BASE_LABEL} {{repo: $repo}}) WHERE n.build IS NULL OR n.build <> $build "
+            f"RETURN n.id AS id LIMIT $batch",
+            f"UNWIND $ids AS id MATCH (n:{BASE_LABEL} {{id: id, repo: $repo}}) DETACH DELETE n",
+            {"repo": repo, "build": build}, progress,
+        )
+        logger.info(
+            "graph_replaced", repo=repo, version=version, nodes=len(delta.upserted_nodes),
+            edges=len(delta.upserted_edges), stale_nodes=stale_nodes, stale_edges=stale_edges,
+        )
+
+    async def delete_repository(self, repo_full_name: str) -> None:
+        """Remove a repository's graph, e.g. when it is disconnected, a batch per write so none overruns."""
+        await self._delete_in_batches(
+            f"MATCH (n:{BASE_LABEL} {{repo: $repo}}) RETURN n.id AS id LIMIT $batch",
+            f"UNWIND $ids AS id MATCH (n:{BASE_LABEL} {{id: id, repo: $repo}}) DETACH DELETE n",
+            {"repo": repo_full_name},
+        )
+
+    async def _delete_in_batches(
+        self, find: str, delete: str, params: dict, progress: IndexProgress | None = None,
+    ) -> int:
+        """Delete what `find` returns (as `id`s), `DELETE_BATCH` at a time, until it finds nothing; how many went."""
+        deleted = 0
+        while True:
+            ids = [row["id"] for row in await self._store.run(find, **params, batch=DELETE_BATCH)]
+            if ids:
+                await self._write(delete, {**params, "ids": ids}, progress, len(ids))
+                deleted += len(ids)
+            if len(ids) < DELETE_BATCH:
+                return deleted
+
+    async def _write(self, query: str, params: dict, progress: IndexProgress | None, rows: int) -> None:
+        """One write transaction, timed for the slow-database warning and counted in the progress."""
+        if progress is None:
+            await self._store.run_write([(query, params)])
+            return
+        with progress.waiting_on(SlowService.GRAPH_DATABASE):
+            await self._store.run_write([(query, params)])
+        progress.advance(rows)
 
     async def module_view(self, repo_full_name: str) -> dict:
         """The module-level payload the dashboard renders, in its existing shape."""
@@ -400,7 +459,8 @@ class Neo4jKnowledgeGraphStore:
         if not rows:
             return None
         row = rows[0]
-        node = {key: value for key, value in dict(row["node"]).items() if key not in SEARCH_PROPERTIES}
+        # `build` only marks which rebuild last wrote the node
+        node = {key: value for key, value in dict(row["node"]).items() if key not in SEARCH_PROPERTIES and key != "build"}
         return {
             "id": node.pop("id"),
             "labels": [label for label in row["labels"] if label != BASE_LABEL],
@@ -722,7 +782,10 @@ class Neo4jKnowledgeGraphStore:
 
     # -- writes ------------------------------------------------------------
 
-    async def _upsert_nodes(self, repo: str, version: str, nodes: Sequence[GraphNode]) -> None:
+    async def _upsert_nodes(
+        self, repo: str, version: str, nodes: Sequence[GraphNode], progress: IndexProgress | None,
+        *, build: str | None = None,
+    ) -> None:
         by_label: dict[NodeLabel, list[dict]] = {}
         for node in nodes:
             properties = dict(node.properties)
@@ -730,17 +793,23 @@ class Neo4jKnowledgeGraphStore:
                 properties |= search_properties(repo, properties)
             by_label.setdefault(node.label, []).append({"id": node.id, "properties": properties})
 
+        # a rebuild replaces the properties whole, so none the new code no longer has survives on a kept node
+        properties = "n = row.properties, n.id = row.id, n.build = $build" if build else "n += row.properties"
         for label, rows in by_label.items():
             query = (
                 f"UNWIND $rows AS row "
                 f"MERGE (n:{BASE_LABEL} {{id: row.id}}) "
-                f"SET n:{_safe_label(label)}, n += row.properties, "
+                f"SET n:{_safe_label(label)}, {properties}, "
                 f"    n.repo = $repo, n.version = $version"
             )
             for chunk in _chunks(rows):
-                await self._store.run_write([(query, {"rows": list(chunk), "repo": repo, "version": version})])
+                params = {"rows": list(chunk), "repo": repo, "version": version, "build": build}
+                await self._write(query, params, progress, len(chunk))
 
-    async def _upsert_edges(self, repo: str, version: str, edges: Sequence[GraphEdge]) -> None:
+    async def _upsert_edges(
+        self, repo: str, version: str, edges: Sequence[GraphEdge], progress: IndexProgress | None,
+        *, build: str | None = None,
+    ) -> None:
         by_type: dict[EdgeType, list[dict]] = {}
         for edge in edges:
             by_type.setdefault(edge.type, []).append({
@@ -750,18 +819,22 @@ class Neo4jKnowledgeGraphStore:
                 "origin_file": edge.origin_file,
             })
 
+        properties = "e = row.properties, e.build = $build" if build else "e += row.properties"
         for edge_type, rows in by_type.items():
             query = (
                 f"UNWIND $rows AS row "
                 f"MATCH (a:{BASE_LABEL} {{id: row.source}}), (b:{BASE_LABEL} {{id: row.target}}) "
                 f"MERGE (a)-[e:{_safe_type(edge_type)}]->(b) "
-                f"SET e += row.properties, e.repo = $repo, e.version = $version, "
+                f"SET {properties}, e.repo = $repo, e.version = $version, "
                 f"    e.origin_file = row.origin_file"
             )
             for chunk in _chunks(rows):
-                await self._store.run_write([(query, {"rows": list(chunk), "repo": repo, "version": version})])
+                params = {"rows": list(chunk), "repo": repo, "version": version, "build": build}
+                await self._write(query, params, progress, len(chunk))
 
-    async def _delete_edges(self, repo: str, keys: Sequence[tuple[str, str, str]]) -> None:
+    async def _delete_edges(
+        self, repo: str, keys: Sequence[tuple[str, str, str]], progress: IndexProgress | None,
+    ) -> None:
         rows = [{"source": source, "target": target, "type": edge_type} for source, target, edge_type in keys]
         query = (
             f"UNWIND $rows AS row "
@@ -770,16 +843,16 @@ class Neo4jKnowledgeGraphStore:
             f"DELETE e"
         )
         for chunk in _chunks(rows):
-            await self._store.run_write([(query, {"rows": list(chunk), "repo": repo})])
+            await self._write(query, {"rows": list(chunk), "repo": repo}, progress, len(chunk))
 
-    async def _delete_nodes(self, repo: str, node_ids: Sequence[str]) -> None:
+    async def _delete_nodes(self, repo: str, node_ids: Sequence[str], progress: IndexProgress | None) -> None:
         query = (
             f"UNWIND $ids AS id "
             f"MATCH (n:{BASE_LABEL} {{id: id, repo: $repo}}) "
             f"DETACH DELETE n"
         )
         for chunk in _chunks(node_ids):
-            await self._store.run_write([(query, {"ids": list(chunk), "repo": repo})])
+            await self._write(query, {"ids": list(chunk), "repo": repo}, progress, len(chunk))
 
 
 class InMemoryKnowledgeGraphStore:
@@ -793,7 +866,7 @@ class InMemoryKnowledgeGraphStore:
     async def ensure_schema(self) -> None:
         self.schema_ensured = True
 
-    async def apply(self, delta: GraphDelta) -> None:
+    async def apply(self, delta: GraphDelta, progress: IndexProgress | None = None) -> None:
         for node in delta.upserted_nodes:
             self.nodes[node.id] = {
                 "id": node.id,
@@ -825,6 +898,23 @@ class InMemoryKnowledgeGraphStore:
                     key: edge for key, edge in self.edges.items()
                     if node_id not in (edge["source"], edge["target"])
                 }
+
+    async def replace(self, delta: GraphDelta, progress: IndexProgress | None = None) -> None:
+        kept_nodes = {node.id for node in delta.upserted_nodes}
+        kept_edges = {edge.key for edge in delta.upserted_edges}
+        self.nodes = {
+            node_id: node for node_id, node in self.nodes.items()
+            if node["repo"] != delta.repo_full_name or node_id in kept_nodes
+        }
+        self.edges = {
+            key: edge for key, edge in self.edges.items()
+            if edge["repo"] != delta.repo_full_name or (
+                key in kept_edges and edge["source"] in self.nodes and edge["target"] in self.nodes
+            )
+        }
+        await self.apply(delta, progress)
+        if progress is not None:
+            progress.start(IndexStage.CLEANING)  # the same steps as the database store reports
 
     async def delete_repository(self, repo_full_name: str) -> None:
         removed = {node_id for node_id, node in self.nodes.items() if node["repo"] == repo_full_name}

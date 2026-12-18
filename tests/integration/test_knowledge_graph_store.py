@@ -18,11 +18,14 @@ from app.knowledge_graph.build.model import (
     GraphNode,
     NodeLabel,
 )
+from app.core.constants import IndexStage
+from app.db import knowledge_graph_store
 from app.db.knowledge_graph_store import (
     BASE_LABEL,
     InMemoryKnowledgeGraphStore,
     Neo4jKnowledgeGraphStore,
 )
+from app.knowledge_graph.progress import IndexProgress
 from app.knowledge_graph.search_text import SEARCH_PROPERTIES
 
 REPO = "octocat/hello-world"
@@ -651,3 +654,113 @@ async def test_nodes_stored_before_keyword_search_are_backfilled_once():
 
 async def test_an_in_memory_store_has_nothing_to_backfill():
     assert await InMemoryKnowledgeGraphStore().backfill_search_properties() == 0
+
+
+def rebuilt_delta(repo: str = REPO) -> GraphDelta:
+    """The starter graph rebuilt after `services` was deleted and `api` changed: one node and its edge are gone."""
+    return GraphDelta(
+        repo_full_name=repo,
+        version="sha-2",
+        upserted_nodes=(
+            GraphNode(id=module_id(repo, "api"), label=NodeLabel.MODULE, properties={"name": "api", "kind": "module", "file_count": 7}),
+            module_node(repo, EXTERNAL_MODULE, kind="external", file_count=0, definition_count=0),
+            file_node(repo, "api/handlers.py"),
+        ),
+        upserted_edges=(
+            GraphEdge(module_id(repo, "api"), module_id(repo, EXTERNAL_MODULE), EdgeType.USES_EXTERNAL, {"weight": 6}),
+            GraphEdge(module_id(repo, "api"), f"{repo}:api/handlers.py", EdgeType.CONTAINS, origin_file="api/handlers.py"),
+        ),
+    )
+
+
+async def test_a_replace_keeps_what_is_still_there_and_removes_only_what_is_gone(store):
+    await store.apply(starter_delta())
+
+    await store.replace(rebuilt_delta())
+
+    assert await store.node_ids(REPO) == {
+        module_id(REPO, "api"), module_id(REPO, EXTERNAL_MODULE), f"{REPO}:api/handlers.py",
+    }
+    view = await store.module_view(REPO)
+    assert [(edge["type"], edge["weight"]) for edge in view["edges"]] == [("EXTERNAL_DEPENDENCY", 6)]
+    api = await store.node_detail(REPO, module_id(REPO, "api"))
+    assert api["properties"]["file_count"] == 7
+    # replaced whole: a property the new code no longer has doesn't linger, and the rebuild's stamp isn't shown
+    assert "definition_count" not in api["properties"]
+    assert "build" not in api["properties"]
+
+
+async def test_a_replace_leaves_other_repositories_alone(store):
+    for repo in (REPO, OTHER_REPO, NEAR_REPO):
+        await store.apply(starter_delta(repo))
+
+    await store.replace(rebuilt_delta())
+
+    assert len(await store.node_ids(OTHER_REPO)) == 4
+    assert len(await store.node_ids(NEAR_REPO)) == 4
+
+
+async def test_a_replace_twice_in_a_row_removes_nothing_still_there(store):
+    """Each rebuild stamps its own id: a second one at the same commit must not sweep the first one's nodes."""
+    await store.replace(rebuilt_delta())
+    await store.replace(rebuilt_delta())
+
+    assert len(await store.node_ids(REPO)) == 3
+    assert len((await store.module_view(REPO))["edges"]) == 1
+
+
+async def test_a_rebuild_of_the_same_commit_still_removes_what_it_no_longer_has(store):
+    """A parser change rebuilds an unchanged commit: what the old parser made and the new one doesn't must go."""
+    await store.replace(starter_delta(version="sha-2"))
+
+    await store.replace(rebuilt_delta())  # also sha-2
+
+    assert module_id(REPO, "services") not in await store.node_ids(REPO)
+
+
+async def test_a_replace_that_stops_before_the_sweep_leaves_the_old_graph_whole(store):
+    """A rebuild cancelled or failed part way must never leave the diagram with holes."""
+    if isinstance(store, InMemoryKnowledgeGraphStore):
+        pytest.skip("only a database write can stop part way")
+    await store.apply(starter_delta())
+
+    async def sweep_fails(*args, **kwargs):
+        raise RuntimeError("connection dropped")
+
+    # set and removed here, not with monkeypatch: the fixture's cleanup deletes through the real method
+    store._delete_in_batches = sweep_fails
+    try:
+        with pytest.raises(RuntimeError):
+            await store.replace(rebuilt_delta())
+    finally:
+        del store._delete_in_batches
+
+    # nothing old is missing: `services` and its edge are still there, next to the rewritten nodes
+    assert module_id(REPO, "services") in await store.node_ids(REPO)
+    assert {edge["type"] for edge in (await store.module_view(REPO))["edges"]} == {"DEPENDS_ON", "EXTERNAL_DEPENDENCY"}
+
+
+async def test_a_replace_reports_its_progress(store):
+    progress = IndexProgress()
+    delta = rebuilt_delta()
+    progress.start(IndexStage.SAVING, total=len(delta.upserted_nodes) + len(delta.upserted_edges))
+    await store.apply(starter_delta())
+
+    await store.replace(delta, progress)
+
+    if isinstance(store, Neo4jKnowledgeGraphStore):
+        # the sweep, counted as its own step: the gone edge, then the gone node, and nothing else
+        assert progress.stage == IndexStage.CLEANING
+        assert progress.done == 2
+    assert progress.graph_touched
+
+
+async def test_deleting_a_repository_goes_in_batches(store, monkeypatch):
+    monkeypatch.setattr(knowledge_graph_store, "DELETE_BATCH", 3)
+    await store.apply(starter_delta())
+    await store.apply(starter_delta(OTHER_REPO))
+
+    await store.delete_repository(REPO)
+
+    assert await store.node_ids(REPO) == set()
+    assert len(await store.node_ids(OTHER_REPO)) == 4

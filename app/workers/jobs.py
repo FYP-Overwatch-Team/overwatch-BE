@@ -3,33 +3,40 @@
 Indexing runs under a per-repo lock held in Mongo (`index_locks`), shared by every
 workspace that connected the repo:
 - one index per repo at a time, so two runs never write conflicting graphs
-- a lock left by a crashed process is reclaimable after `parse_lock_stale_minutes`
+- a running index writes a heartbeat, with its progress, every `index_heartbeat_seconds`; a lock
+  whose heartbeat stopped for `index_stale_seconds` belongs to a dead process (a deploy, a crash)
+  and is reclaimable, and the recovery pass restarts that index once
+- a member can cancel: the run stops within a heartbeat, and the graph it had stays
 - a push that arrives mid-index is recorded and run before the lock is released
 
 The indexing itself lives in `app/knowledge_graph/pipeline.py`; this module
-owns when it runs and what happens if it fails.
+owns when it runs and what happens if it fails or stops.
 """
 
 import asyncio
+from collections.abc import Coroutine
 from datetime import timedelta
+from typing import Any
+from uuid import uuid4
 
 import structlog
-from neo4j.exceptions import ServiceUnavailable, SessionExpired
+from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
 from pymongo.errors import DuplicateKeyError
 
 from app.connectors import doc_sync, registry, repository as connectors, sync
 from app.core.config import get_settings
-from app.core.constants import ConnectorCategory, JobStatus
+from app.core.constants import ConnectorCategory, IndexStage, JobStatus, SlowService
 from app.core.exceptions import ExternalServiceError
 from app.core.time import utcnow
 from app.db import mongo
 from app.documents import service as documents
 from app.embeddings import code as code_embeddings
-from app.github import checkout, repository
+from app.github import checkout, repository, service as github_service
 from app.integrations import git_cli
 from app.integrations.github_app import InstallationGone, get_github_app
 from app.knowledge_graph.build import GRAPH_BUILD_VERSION
 from app.knowledge_graph.pipeline import IndexingPipeline
+from app.knowledge_graph.progress import IndexProgress
 from app.services.facts_repository import get_facts_store
 from app.db.knowledge_graph_store import get_knowledge_graph_store
 
@@ -37,9 +44,23 @@ logger = structlog.get_logger("app.jobs")
 
 # follow-up syncs one lock holder drains before releasing, so a push storm can't pin a worker
 MAX_FOLLOW_UP_SYNCS = 3
+# times the recovery pass restarts an index whose process died, before calling it failed
+MAX_RECOVERIES = 1
 
 #: stored in place of the driver's text, which names the database host and tells a member nothing (the log keeps it)
 GRAPH_UNREACHABLE = "Couldn't reach the graph database. Try again in a few minutes."
+GRAPH_TOO_SLOW = "The graph database took too long to respond. Try again in a few minutes."
+INDEX_CANCELLED = "Indexing was cancelled."
+#: parts of the codes Neo4j gives a write it ended for running past NEO4J_WRITE_TIMEOUT_SECONDS
+GRAPH_WRITE_ENDED = ("TimedOut", "Terminated", "LockClientStopped")
+INDEX_INTERRUPTED = "Indexing stopped unexpectedly. Try again."
+
+# why a run's work was stopped from outside it: a member cancelled, or another run took the lock over
+_CANCELLED = "cancelled"
+_TAKEN_OVER = "taken_over"
+
+# indexes the recovery pass restarted: the event loop keeps only weak references to tasks
+_restarted: set[asyncio.Task] = set()
 
 
 async def run_index(repo_full_name: str, *, full: bool = False) -> None:
@@ -48,35 +69,87 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
     The graph is shared by every workspace that connected the repo, so this runs once per repo.
     If another index holds the lock, the request is recorded and run by that holder.
     """
-    if not await _claim(repo_full_name):
+    run_id = uuid4().hex
+    if not await _claim(repo_full_name, run_id):
         await _record_pending(repo_full_name, full)
         logger.info("index_deferred_lock_held", repo=repo_full_name)
         return
 
+    progress = IndexProgress()
+    stopped: dict[str, str] = {}
+    work = asyncio.create_task(_run_claimed(repo_full_name, full, progress))
+    watcher = asyncio.create_task(_watch(repo_full_name, run_id, progress, work, stopped))
     try:
-        await _index(repo_full_name, full=full)
-        for _ in range(MAX_FOLLOW_UP_SYNCS):
-            pending_full = await _take_pending(repo_full_name)
-            if pending_full is None:
-                break
-            logger.info("index_draining_pending", repo=repo_full_name, full=pending_full)
-            await _index(repo_full_name, full=pending_full)
+        await work
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            # the process is stopping: the heartbeat stops with it, and the recovery pass restarts the index
+            raise
+        if stopped.get("reason") == _CANCELLED:
+            logger.info("index_cancelled", repo=repo_full_name, stage=progress.stage)
+            await _release_cancelled(repo_full_name, run_id, graph_touched=progress.graph_touched)
         else:
-            logger.warning("index_followups_exhausted", repo=repo_full_name)
-        await _release(repo_full_name, JobStatus.DONE)
+            logger.warning("index_taken_over", repo=repo_full_name)  # the run that took the lock carries on
     except Exception as exc:
         logger.exception("index_failed", repo=repo_full_name)
-        await _release(repo_full_name, JobStatus.FAILED, error=_failure_message(exc))
+        await _release(
+            repo_full_name, run_id, JobStatus.FAILED, error=_failure_message(exc),
+            graph_incomplete=progress.graph_touched,
+        )
+    else:
+        await _release(repo_full_name, run_id, JobStatus.DONE)
+    finally:
+        watcher.cancel()
+    # disconnected everywhere while it ran (a disconnect also cancels it): the purge has been, so what this run wrote goes too
+    if await repository.find_any(repo_full_name) is None:
+        await github_service.purge(repo_full_name)
+
+
+async def _run_claimed(repo_full_name: str, full: bool, progress: IndexProgress) -> None:
+    await _index(repo_full_name, full=full, progress=progress)
+    for _ in range(MAX_FOLLOW_UP_SYNCS):
+        pending_full = await _take_pending(repo_full_name)
+        if pending_full is None:
+            break
+        logger.info("index_draining_pending", repo=repo_full_name, full=pending_full)
+        await _index(repo_full_name, full=pending_full, progress=progress)
+    else:
+        logger.warning("index_followups_exhausted", repo=repo_full_name)
+
+
+async def _watch(
+    repo_full_name: str, run_id: str, progress: IndexProgress, work: asyncio.Task, stopped: dict[str, str],
+) -> None:
+    """Beat for the run until it ends: record that it's alive and how far it got, and stop it when cancelled."""
+    while True:
+        await asyncio.sleep(get_settings().index_heartbeat_seconds)
+        try:
+            lock = await mongo.index_locks().find_one_and_update(
+                {"_id": repo_full_name, "run_id": run_id},
+                {"$set": {"heartbeat_at": utcnow(), "progress": progress.snapshot()}},
+                projection={"cancel_requested_at": 1},
+            )
+        except Exception:
+            # a Mongo blip: the next beat tries again, well inside `index_stale_seconds`
+            logger.exception("index_heartbeat_failed", repo=repo_full_name)
+            continue
+        if lock is None or lock.get("cancel_requested_at"):
+            stopped["reason"] = _TAKEN_OVER if lock is None else _CANCELLED
+            work.cancel()
+            return
 
 
 def _failure_message(exc: Exception) -> str:
-    """What a failed index shows members: a plain line when the graph database is down, else the error itself."""
+    """What a failed index shows members: a plain line when the graph database is down or too slow, else the error itself."""
     if isinstance(exc, (ServiceUnavailable, SessionExpired)):
         return GRAPH_UNREACHABLE
+    if isinstance(exc, Neo4jError) and any(word in (exc.code or "") for word in GRAPH_WRITE_ENDED):
+        return GRAPH_TOO_SLOW
     return str(exc)
 
 
-async def _index(repo_full_name: str, *, full: bool) -> None:
+async def _index(repo_full_name: str, *, full: bool, progress: IndexProgress) -> None:
     repo = await repository.find_any(repo_full_name)
     if repo is None:
         return  # disconnected everywhere while queued
@@ -85,35 +158,46 @@ async def _index(repo_full_name: str, *, full: bool) -> None:
     if repo.get("graph_build_version") != GRAPH_BUILD_VERSION and not full:
         logger.info("graph_rebuild_forced", repo=repo_full_name, stored=repo.get("graph_build_version"))
         full = True
+    # a run that stopped part way through writing left a graph its stored facts don't describe
+    if repo.get("graph_incomplete") and not full:
+        logger.info("graph_rebuild_forced_incomplete", repo=repo_full_name)
+        full = True
 
+    progress.start(IndexStage.DOWNLOADING)
     try:
         token = await get_github_app().installation_token(repo["installation_id"])
     except InstallationGone:
         await repository.update_all(repo_full_name, {"access_status": "revoked"}, installation_id=repo["installation_id"])
         raise
-    workdir = await checkout.update(repo_full_name, token)
+    with progress.waiting_on(SlowService.GITHUB):
+        workdir = await checkout.update(repo_full_name, token)
     version = await git_cli.current_commit(workdir)
 
     pipeline = IndexingPipeline(get_facts_store(), get_knowledge_graph_store())
-    result = await pipeline.index(repo_full_name, workdir, version, full=full)
+    result = await pipeline.index(repo_full_name, workdir, version, full=full, progress=progress)
 
     await repository.update_all(repo_full_name, {
         "graph_version": result.version,
         "graph_build_version": result.build_version,
         "graph_stats": result.as_stats_document(),
+        "graph_incomplete": False,
         "indexed_at": utcnow(),
     })
+    progress.graph_touched = False  # the graph and its facts agree again, whatever happens next
     if code_embeddings.enabled():
-        await _embed_code(repo, result.version, include_symbols=result.stats.get("symbol_layer") == "included")
+        await _embed_code(
+            repo, result.version, include_symbols=result.stats.get("symbol_layer") == "included", progress=progress,
+        )
 
 
-async def _embed_code(repo: dict, version: str, *, include_symbols: bool) -> None:
+async def _embed_code(repo: dict, version: str, *, include_symbols: bool, progress: IndexProgress) -> None:
     """Keep the repo's code findable by meaning; the graph is already written, so failing here never fails the index."""
     repo_full_name = repo["repo_full_name"]
     facts = await get_facts_store().load_all(repo_full_name)
     try:
         counts = await code_embeddings.sync(
             repo_full_name, version, facts, include_symbols=include_symbols, workspace_id=repo["workspace_id"],
+            progress=progress,
         )
     except ExternalServiceError:
         logger.warning("code_embeddings_unavailable", repo=repo_full_name)
@@ -129,28 +213,92 @@ async def _embed_code(repo: dict, version: str, *, include_symbols: bool) -> Non
     await repository.update_all(repo_full_name, {"graph_stats.embeddings": counts})
 
 
-async def _claim(repo_full_name: str) -> bool:
-    """Take the repo's indexing lock, reclaiming one abandoned by a crashed run."""
+async def _claim(repo_full_name: str, run_id: str) -> bool:
+    """Take the repo's indexing lock, reclaiming one whose run stopped beating (a crashed or restarted process)."""
     now = utcnow()
-    stale_before = now - timedelta(minutes=get_settings().parse_lock_stale_minutes)
     try:
         # a held lock doesn't match, so the upsert collides with it on _id
         await mongo.index_locks().update_one(
-            {"_id": repo_full_name, "$or": [{"started_at": None}, {"started_at": {"$lt": stale_before}}]},
-            {"$set": {"started_at": now}},
+            {"_id": repo_full_name, **repository.reclaimable_index_lock()},
+            {"$set": {
+                "started_at": now, "heartbeat_at": now, "run_id": run_id,
+                "progress": None, "cancel_requested_at": None,
+            }},
             upsert=True,
         )
     except DuplicateKeyError:
         return False
-    await repository.update_all(repo_full_name, {"parse_status": JobStatus.IN_PROGRESS, "parse_started_at": now})
+    await repository.update_all(repo_full_name, {
+        "parse_status": JobStatus.IN_PROGRESS, "parse_started_at": now, "index_cancelled": False,
+    })
     return True
 
 
-async def _release(repo_full_name: str, status: str, error: str | None = None) -> None:
-    await repository.update_all(repo_full_name, {
-        "parse_status": status, "parse_error": error, "parse_started_at": None,
+async def _release(
+    repo_full_name: str, run_id: str | None, status: str, error: str | None = None,
+    *, cancelled: bool = False, graph_incomplete: bool = False,
+) -> None:
+    """Free the lock and record how the run ended, unless the lock was taken over (that run reports instead).
+
+    `run_id` None frees whatever holds it: the recovery pass giving up on a dead run.
+    """
+    owner = {} if run_id is None else {"run_id": run_id}
+    freed = await mongo.index_locks().find_one_and_update(
+        {"_id": repo_full_name, **owner},
+        {"$set": {
+            "started_at": None, "heartbeat_at": None, "run_id": None, "progress": None,
+            "cancel_requested_at": None, "recoveries": 0,
+        }},
+    )
+    if freed is None and run_id is not None:
+        return
+    fields: dict[str, Any] = {
+        "parse_status": status, "parse_error": error, "parse_started_at": None, "index_cancelled": cancelled,
+    }
+    if graph_incomplete:
+        fields["graph_incomplete"] = True
+    await repository.update_all(repo_full_name, fields)
+
+
+async def _release_cancelled(repo_full_name: str, run_id: str, *, graph_touched: bool) -> None:
+    """A cancelled re-index leaves the repo indexed, on the graph it had; a cancelled first index failed."""
+    repo = await repository.find_any(repo_full_name)
+    indexed = repo is not None and repo.get("indexed_at") is not None
+    await _release(
+        repo_full_name, run_id, JobStatus.DONE if indexed else JobStatus.FAILED,
+        error=None if indexed else INDEX_CANCELLED, cancelled=True, graph_incomplete=graph_touched,
+    )
+
+
+async def recover_interrupted_indexes() -> None:
+    """Restart, once, an index whose process died part way (a deploy, a crash); after that, mark it failed.
+
+    A repo still queued or running whose lock has stopped beating has nobody working on it. Prod runs
+    one API process; were there several, two passes could restart the same index, and the lock would
+    queue the second as a follow-up rather than run both.
+    """
+    stale_before = utcnow() - timedelta(seconds=get_settings().index_stale_seconds)
+    stuck = await mongo.repos().distinct("repo_full_name", {
+        "parse_status": {"$in": [JobStatus.PENDING, JobStatus.IN_PROGRESS]}, "updated_at": {"$lt": stale_before},
     })
-    await mongo.index_locks().update_one({"_id": repo_full_name}, {"$set": {"started_at": None}})
+    for repo_full_name in stuck:
+        if await mongo.index_locks().count_documents({"_id": repo_full_name, **repository.live_index_lock()}):
+            continue  # a live run: a long one, or one that this repo's queued request is waiting behind
+        lock = await mongo.index_locks().find_one({"_id": repo_full_name}, {"recoveries": 1}) or {}
+        if lock.get("recoveries", 0) >= MAX_RECOVERIES:
+            logger.warning("index_interrupted_gave_up", repo=repo_full_name)
+            await _release(repo_full_name, None, JobStatus.FAILED, error=INDEX_INTERRUPTED, graph_incomplete=True)
+            continue
+        await mongo.index_locks().update_one({"_id": repo_full_name}, {"$inc": {"recoveries": 1}}, upsert=True)
+        logger.warning("index_restarted_after_interruption", repo=repo_full_name)
+        # full: nothing says how far the dead run got with the graph
+        _start(run_index(repo_full_name, full=True))
+
+
+def _start(coroutine: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(coroutine)
+    _restarted.add(task)
+    task.add_done_callback(_restarted.discard)
 
 
 async def _record_pending(repo_full_name: str, full: bool) -> None:

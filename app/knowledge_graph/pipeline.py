@@ -28,6 +28,7 @@ from typing import Any
 
 import structlog
 
+from app.core.constants import IndexStage
 from app.knowledge_graph import project_config
 from app.knowledge_graph.build import (
     GRAPH_BUILD_VERSION,
@@ -46,6 +47,7 @@ from app.knowledge_graph.facts import FileFacts
 from app.knowledge_graph.limits import DEFAULT_LIMITS, Limits
 from app.knowledge_graph.link import link_repository
 from app.knowledge_graph.ports import FactsStore, KnowledgeGraphStore
+from app.knowledge_graph.progress import IndexProgress
 from app.knowledge_graph.sync_plan import SyncPlan, merge_facts, plan_sync
 
 logger = structlog.get_logger("app.knowledge_graph.pipeline")
@@ -102,16 +104,21 @@ class IndexingPipeline:
         version: str,
         *,
         full: bool = False,
+        progress: IndexProgress | None = None,
     ) -> IndexResult:
         """Index a checkout, writing only what changed unless `full` is set."""
+        progress = progress or IndexProgress()
+        progress.start(IndexStage.READING)
         discovered, skipped = await asyncio.to_thread(self._discover, checkout)
         config = await asyncio.to_thread(project_config.load, checkout)
         hashes = await asyncio.to_thread(_hash_files, discovered)
 
         stored_fingerprints = {} if full else await self._facts.fingerprints(repo_full_name)
         plan = plan_sync(discovered, stored_fingerprints, known_hashes=hashes)
+        progress.start(IndexStage.READING, total=len(plan.to_extract))
 
         outcomes = await asyncio.to_thread(self._extract, plan.to_extract)
+        progress.advance(len(plan.to_extract))
         extracted = [outcome.facts for outcome in outcomes if outcome.facts is not None]
         for outcome in outcomes:
             if outcome.skip_reason is not None:
@@ -125,15 +132,16 @@ class IndexingPipeline:
             repo_full_name, version, config, stored_facts, current_facts, skipped, full,
         )
 
-        if full:
-            # A full index starts from a clean slate, so nothing an earlier
-            # run left behind can survive as an orphan.
-            await self._graph.delete_repository(repo_full_name)
-
         # Graph first, facts second. If the graph write fails, the facts cache
         # still describes the previous commit, so the next sync re-does the
         # work rather than believing it is already applied.
-        await self._graph.apply(delta)
+        progress.start(IndexStage.SAVING, total=sum(delta.summary().values()))
+        if full:
+            # Replaced, not emptied and refilled: nothing an earlier run left behind survives as an
+            # orphan, and a rebuild that stops part way still leaves the whole previous graph.
+            await self._graph.replace(delta, progress)
+        else:
+            await self._graph.apply(delta, progress)
         await self._persist_facts(repo_full_name, extracted, plan, full)
 
         result = IndexResult(

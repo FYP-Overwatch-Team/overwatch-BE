@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = ""
+    # Every graph write is bounded: one cut off by a dropped connection would otherwise keep its locks, and the
+    # retry waiting on them, forever. The database cancels and undoes a write that overruns.
+    neo4j_write_timeout_seconds: int = 120
+    # a pooled connection idle this long is checked before reuse, so one a network change killed isn't handed out
+    neo4j_liveness_check_seconds: int = 30
 
     # GitHub App (sign-in via user authorization, repo access via installations)
     github_app_client_id: str = ""
@@ -128,9 +133,14 @@ class Settings(BaseSettings):
 
     # Every git invocation is bounded; a hung clone must not pin a worker.
     git_command_timeout_seconds: int = 300
-    # A parse lock older than this is assumed to belong to a crashed run and
-    # can be reclaimed, so a restart mid-parse cannot wedge a repository.
+    # A re-index request finds a queued or running index older than this lost to a restart, and may queue another.
     parse_lock_stale_minutes: int = 15
+    # A running index records that it's alive, with its progress, this often, and sees whether it was cancelled.
+    index_heartbeat_seconds: float = 3
+    # An index silent this long is taken for dead (a restart, a crash): its lock can be reclaimed, and the
+    # recovery pass, every `index_recovery_interval_seconds`, restarts it once.
+    index_stale_seconds: int = 120
+    index_recovery_interval_seconds: int = 60
 
     # Where uploaded files (doc images) live: "local" (a folder, for dev), "s3" (AWS) or "r2" (Cloudflare).
     # Bucket credentials come from the standard AWS sources (env vars, instance role), never from here; an R2
