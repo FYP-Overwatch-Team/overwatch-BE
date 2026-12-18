@@ -12,9 +12,11 @@ model is tested on the same newest commits, which neither model learned from, an
 whichever did better is kept; it's used only if it beats the rules. So a retrain can
 never make a repo's ranking worse than what it had, as far as its newest commits show.
 
-Code likeness isn't replayed (it would mean a vector search per file), so the model learns
-nothing from it; at serving it ranks on the same other facts, and likeness still shows in
-the reasons.
+Code likeness is replayed as the code map is: from today's code, for every commit. The repo's
+vectors are read once and the files alike are worked out for every file the questions ask
+about (`shortlist.similar_many`), with the same cutoff as serving. Vectors come in over
+several indexes (a run embeds only so many), so the model is trained again once the repo
+keeps `VECTOR_GROWTH` times the vectors it was trained with.
 
 Bounded on large repos: the newest `MAX_REPLAY_COMMITS` commits are replayed; questions come
 from the newest of those, up to `MAX_QUESTION_COMMITS` commits and `MAX_QUESTIONS` questions
@@ -41,12 +43,13 @@ from datetime import datetime
 import structlog
 
 from app.blast_radius import evaluation, history, ranking, replay, service, shortlist
-from app.blast_radius.facts import FACT_LABELS, FACT_NAMES, FileHistory, facts
+from app.blast_radius.facts import FACT_NAMES, FileHistory, facts
 from app.blast_radius.shortlist import Candidate
 from app.core.config import get_settings
 from app.core.constants import CoChangeStatus, RankingModelStatus
 from app.core.time import utcnow
 from app.db import mongo
+from app.embeddings import service as embeddings
 from app.integrations import git_cli
 
 try:
@@ -68,13 +71,15 @@ MAX_REPLAY_COMMITS = 1500
 MAX_QUESTION_COMMITS = 600
 #: one question per file a commit changed; this many bound the facts worked out, so the time a run takes
 MAX_QUESTIONS = 4000
+#: trained again once the repo keeps this many times the code vectors it was trained with, and at least
+#: `MIN_NEW_VECTORS` more: what it learnt of code likeness rests on the files that had vectors then
+VECTOR_GROWTH = 1.5
+MIN_NEW_VECTORS = 50
 MAX_CODE_MAP_FILES = 2000
 MAX_TRAIN_ROWS = 300_000
 #: the training worker's caps: address space, and CPU seconds before the kernel stops it
 TRAIN_MEMORY_MB = 1536
 TRAIN_CPU_SECONDS = 900
-#: how many facts a reason names, of those that lifted a file most
-REASON_FACTS = 2
 #: loaded models kept in memory, one per repo
 MAX_LOADED = 64
 
@@ -145,11 +150,13 @@ async def train_if_due(repo_full_name: str, *, keep_alive: KeepAlive | None = No
         return {"outcome": "too_little_history", "commits": commits}
     # counted from every commit seen, which a recount never takes back (it resets `commits` to the newest few thousand)
     seen = state.get("seen_commits", commits)
+    vectors = await embeddings.count_code(repo_full_name)
     stored = await mongo.ranking_models().find_one({"_id": repo_full_name}, {"model": 0})
     if stored:
         new = seen - stored.get("history_commits", 0)
         settled = stored.get("fact_names") == list(FACT_NAMES) or stored.get("failed_at")
-        if settled and new < get_settings().blast_radius_model_retrain_commits:
+        if settled and new < get_settings().blast_radius_model_retrain_commits \
+                and not more_vectors(stored.get("code_vectors", 0), vectors):
             return {"outcome": "up_to_date", "status": stored.get("status"), "new_commits": new}
     try:
         return await train(repo_full_name, history_commits=seen, keep_alive=keep_alive)
@@ -157,7 +164,7 @@ async def train_if_due(repo_full_name: str, *, keep_alive: KeepAlive | None = No
         # noted, so a failed run (Neo4j down, the worker stopped at its caps) isn't repeated on every push
         await mongo.ranking_models().update_one(
             {"_id": repo_full_name},
-            {"$set": {"failed_at": utcnow(), "history_commits": seen},
+            {"$set": {"failed_at": utcnow(), "history_commits": seen, "code_vectors": vectors},
              "$setOnInsert": {"status": RankingModelStatus.REJECTED, "fact_names": list(FACT_NAMES)}},
             upsert=True,
         )
@@ -181,12 +188,17 @@ async def train(repo_full_name: str, *, history_commits: int = 0, keep_alive: Ke
 
     asking = asking_commits(ordered, max_files=max_files)
     existing = await shortlist.current_files(repo_full_name)
-    code_map = await _code_maps(repo_full_name, ordered, asking, existing, keep_alive=keep_alive)
+    asked = _asked_files(ordered, asking, existing)
+    code_map = await _code_maps(repo_full_name, asked, keep_alive=keep_alive)
+    vectors = await embeddings.count_code(repo_full_name)
+    similar = await shortlist.similar_many(repo_full_name, asked)
     current = await _current(repo_full_name)
-    fitted = await fit_isolated(ordered, code_map, max_files=max_files, current=current, keep_alive=keep_alive)
+    fitted = await fit_isolated(
+        ordered, code_map, similar=similar, max_files=max_files, current=current, keep_alive=keep_alive,
+    )
     if fitted is None:
-        # noted, so the next index doesn't replay the history again until more commits come
-        checked = {"checked_at": utcnow(), "history_commits": history_commits}
+        # noted, so the next index doesn't replay the history again until more commits (or vectors) come
+        checked = {"checked_at": utcnow(), "history_commits": history_commits, "code_vectors": vectors}
         if current is None:  # nothing usable on these facts: the rules
             checked |= {"status": RankingModelStatus.REJECTED, "fact_names": list(FACT_NAMES)}
         await mongo.ranking_models().update_one(
@@ -205,6 +217,7 @@ async def train(repo_full_name: str, *, history_commits: int = 0, keep_alive: Ke
         "fact_names": list(FACT_NAMES),
         "checked_at": utcnow(),
         "history_commits": history_commits,
+        "code_vectors": vectors,
         "recall": fitted.recall,
         "ndcg": fitted.ndcg,
         "test_questions": fitted.test_questions,
@@ -220,6 +233,11 @@ async def train(repo_full_name: str, *, history_commits: int = 0, keep_alive: Ke
     return {"outcome": "kept_current" if keep_current else "trained", "status": status,
             "test_questions": fitted.test_questions,
             **{f"recall_{name.replace(' ', '_')}": round(value, 3) for name, value in fitted.recall.items()}}
+
+
+def more_vectors(trained_with: int, now: int) -> bool:
+    """Whether the repo keeps enough more code vectors than a model was trained with to train it again."""
+    return now - trained_with >= MIN_NEW_VECTORS and now >= trained_with * VECTOR_GROWTH
 
 
 def beats_rules(fitted: Fitted, name: str) -> bool:
@@ -249,6 +267,7 @@ async def fit_isolated(
     *,
     max_files: int,
     current: str | None,
+    similar: Mapping[str, Mapping[str, float]] | None = None,
     keep_alive: KeepAlive | None = None,
 ) -> Fitted | None:
     """`fit` in a worker process of its own, at low priority and capped in memory and CPU time.
@@ -261,7 +280,7 @@ async def fit_isolated(
         initializer=_init_trainer, initargs=(TRAIN_MEMORY_MB, TRAIN_CPU_SECONDS),
     )
     work = asyncio.get_running_loop().run_in_executor(
-        pool, functools.partial(_fit_from_text, ordered, code_map, max_files=max_files, current=current),
+        pool, functools.partial(_fit_from_text, ordered, code_map, similar or {}, max_files=max_files, current=current),
     )
     try:
         while not (await asyncio.wait({work}, timeout=KEEP_ALIVE_SECONDS))[0]:
@@ -292,7 +311,7 @@ def _init_trainer(memory_mb: int, cpu_seconds: int) -> None:
             logger.info("trainer_limit_unavailable", limit=limit)
 
 
-def _fit_from_text(ordered, code_map, *, max_files: int, current: str | None) -> Fitted | None:
+def _fit_from_text(ordered, code_map, similar, *, max_files: int, current: str | None) -> Fitted | None:
     """In the worker: load the current model, if it loads, and fit."""
     booster = None
     if current:
@@ -300,7 +319,7 @@ def _fit_from_text(ordered, code_map, *, max_files: int, current: str | None) ->
             booster = _booster(current)
         except Exception:
             logger.warning("ranking_model_unreadable")
-    return fit(ordered, code_map, max_files=max_files, current=booster)
+    return fit(ordered, code_map, similar=similar, max_files=max_files, current=booster)
 
 
 def _booster(text: str):
@@ -333,10 +352,12 @@ def fit(
     test_share: float = TEST_SHARE,
     params: Mapping | None = None,
     current=None,
+    similar: Mapping[str, Mapping[str, float]] | None = None,
 ) -> Fitted | None:
     """Train on the questions before the newest `test_share` of asking commits and score on those; None if too few.
 
     With `current` (the repo's model now) it's scored on the same questions, as `CURRENT`.
+    `similar[path]` is `{other: likeness}`, as `shortlist.similar_many` gives it.
     """
     lightgbm = _lightgbm()
     import numpy
@@ -354,7 +375,8 @@ def fit(
     gains = {name: 0.0 for name in names}  # nDCG summed over the questions with anything to find
     findable = 0
     tested = 0
-    for question in replay.questions(ordered, code_map=code_map, similar={}, max_files=max_files, warmup=asking[0]):
+    for question in replay.questions(ordered, code_map=code_map, similar=similar or {}, max_files=max_files,
+                                     warmup=asking[0]):
         if question.commit_index < cut:
             if question.candidates:
                 chunks.append((numpy.asarray(question.facts, dtype=numpy.float32),
@@ -399,17 +421,23 @@ def fit(
     )
 
 
-async def _code_maps(
-    repo_full_name: str, ordered: Sequence[tuple[history.Commit, list[str]]], asking: Iterable[int], existing: set[str],
-    *, keep_alive: KeepAlive | None = None,
-) -> dict[str, dict[str, tuple[int, int]]]:
-    """The code map of the files the questions ask about, most often changed first, up to `MAX_CODE_MAP_FILES`.
+def _asked_files(
+    ordered: Sequence[tuple[history.Commit, list[str]]], asking: Iterable[int], existing: set[str],
+) -> list[str]:
+    """The files the questions ask about, most often changed first, up to `MAX_CODE_MAP_FILES`.
 
-    Files gone from the repo have no code map today; the rest past the cap are replayed without one.
+    Files gone from the repo have no code map or vector today; the rest past the cap are replayed without them.
     """
     changed = Counter(path for index in asking for path in ordered[index][1] if path in existing)
+    return [path for path, _ in changed.most_common(MAX_CODE_MAP_FILES)]
+
+
+async def _code_maps(
+    repo_full_name: str, paths: list[str], *, keep_alive: KeepAlive | None = None,
+) -> dict[str, dict[str, tuple[int, int]]]:
+    """The code map of each of `paths`."""
     maps: dict[str, dict[str, tuple[int, int]]] = {}
-    for count, (path, _) in enumerate(changed.most_common(MAX_CODE_MAP_FILES), start=1):
+    for count, path in enumerate(paths, start=1):
         maps[path] = await shortlist.code_map(repo_full_name, path)
         if keep_alive is not None and count % KEEP_ALIVE_EVERY == 0:
             await keep_alive()
@@ -451,7 +479,7 @@ def rank(
     now: datetime,
     limit: int,
 ) -> list[ranking.Ranked]:
-    """The `limit` candidates the model scores highest, each with the facts that lifted it most among its reasons."""
+    """The `limit` candidates the model scores highest, in that order, each with what's known about it in words."""
     if not candidates:
         return []
     import numpy
@@ -461,24 +489,16 @@ def rank(
               candidate_history=histories.get(candidate.path, FileHistory()), now=now)
         for candidate in candidates
     ], dtype=numpy.float32)
-    order = _order(booster, rows)[:limit]
-    lifts = booster.predict(rows[order], pred_contrib=True)  # per fact, then the baseline
     return [
         ranking.Ranked(
             candidates[index],
             ranking.together_share(candidates[index], changed_history.commits),
-            (*ranking.reasons(candidates[index], changed_history.commits), *_weighed(lift)),
+            ranking.reasons(candidates[index], changed, changed_history.commits),
         )
-        for index, lift in zip(order, lifts, strict=True)
+        for index in _order(booster, rows)[:limit]
     ]
 
 
 def _order(booster, rows) -> list[int]:
     scores = booster.predict(rows)
     return sorted(range(len(scores)), key=lambda index: -scores[index])
-
-
-def _weighed(lift: Sequence[float]) -> tuple[str, ...]:
-    top = sorted((index for index in range(len(FACT_NAMES)) if lift[index] > 0), key=lambda index: -lift[index])
-    named = [FACT_LABELS[FACT_NAMES[index]] for index in top[:REASON_FACTS]]
-    return (f"Weighed most: {' and '.join(named)}",) if named else ()

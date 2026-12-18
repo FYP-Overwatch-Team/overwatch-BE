@@ -10,7 +10,8 @@ file: those are the facts the ranking reads next. Files that no longer exist are
 """
 
 import asyncio
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -124,6 +125,67 @@ async def similar(repo_full_name: str, path: str) -> dict[str, float]:
         if other and other != path and score >= threshold:
             found[other] = max(score, found.get(other, score))  # a file's best match among it and its functions
     return dict(sorted(found.items(), key=lambda item: -item[1]))
+
+
+async def similar_many(repo_full_name: str, paths: Iterable[str]) -> dict[str, dict[str, float]]:
+    """`similar` for many files at once, from one read of the repo's vectors; files with nothing alike are left out.
+
+    For training, where a search per file would be thousands of them. The same files, cutoff and
+    best match per file as `similar`, but exact where the served search (Atlas) is approximate.
+    """
+    if not code_embeddings.enabled():
+        return {}
+    stored = await embeddings.code_vectors(repo_full_name)
+    if not stored:
+        return {}
+    threshold = get_settings().code_similarity_threshold
+    return await asyncio.to_thread(_nearest_files, repo_full_name, stored, list(dict.fromkeys(paths)), threshold)
+
+
+#: files compared with the whole repo at a time in `similar_many`: a block of scores, not one per pair of files
+_SIMILAR_BLOCK = 256
+
+
+def _nearest_files(
+    repo_full_name: str, stored: Sequence[tuple[str, object]], paths: list[str], threshold: float,
+) -> dict[str, dict[str, float]]:
+    import numpy
+
+    arrays = [_as_array(vector) for _, vector in stored]
+    width = Counter(len(array) for array in arrays).most_common(1)[0][0]  # a stray vector of another size is skipped
+    rows = [index for index, array in enumerate(arrays) if len(array) == width]
+    matrix = numpy.stack([arrays[index] for index in rows]).astype(numpy.float32)
+    norms = numpy.linalg.norm(matrix, axis=1)
+    matrix /= numpy.where(norms == 0, 1.0, norms)[:, None]  # a zero vector reads like nothing, as `cosine` says
+    ref_ids = [stored[index][0] for index in rows]
+    owners = [_path_of(repo_full_name, ref_id) for ref_id in ref_ids]
+    row_of = {ref_id: row for row, ref_id in enumerate(ref_ids)}
+    asked = [(path, row_of[file_id(repo_full_name, path)]) for path in paths if file_id(repo_full_name, path) in row_of]
+    nearest = min(PER_SOURCE, len(ref_ids))
+
+    found: dict[str, dict[str, float]] = {}
+    for start in range(0, len(asked), _SIMILAR_BLOCK):
+        block = asked[start:start + _SIMILAR_BLOCK]
+        scores = matrix[[row for _, row in block]] @ matrix.T
+        for (path, _), row_scores in zip(block, scores, strict=True):
+            top = numpy.argpartition(-row_scores, nearest - 1)[:nearest]
+            likeness: dict[str, float] = {}
+            for index in top[numpy.argsort(-row_scores[top])]:
+                other, score = owners[index], float(row_scores[index])
+                if other and other != path and score >= threshold:
+                    likeness[other] = max(score, likeness.get(other, score))
+            if likeness:
+                found[path] = dict(sorted(likeness.items(), key=lambda item: -item[1]))
+    return found
+
+
+def _as_array(stored):
+    """A stored vector as a float32 array: packed (after its two-byte header) or, written before packing, a list."""
+    import numpy
+
+    if isinstance(stored, list):
+        return numpy.asarray(stored, dtype=numpy.float32)
+    return numpy.frombuffer(bytes(stored), dtype="<f4", offset=2)
 
 
 def _path_of(repo_full_name: str, ref_id: str) -> str | None:

@@ -128,6 +128,30 @@ async def stored_code_vector(repo_full_name: str, ref_id: str) -> list[float] | 
     return decode(doc["vector"]) if doc else None
 
 
+async def code_vectors(repo_full_name: str) -> list[tuple[str, Binary | bytes | list[float]]]:
+    """Every vector kept for the repository's code from the current model, as stored: `(graph node id, vector)`.
+
+    At most `code_embedding_repo_limit`, which is all a repository may keep.
+    """
+    embedder = get_embedder()
+    if embedder is None:
+        return []
+    cursor = mongo.embeddings().find(
+        {"repo": repo_full_name, "kind": EmbeddingKind.CODE, "model": embedder.model}, {"_id": 0, "ref_id": 1, "vector": 1},
+    ).limit(get_settings().code_embedding_repo_limit)
+    return [(doc["ref_id"], doc["vector"]) async for doc in cursor]
+
+
+async def count_code(repo_full_name: str) -> int:
+    """How many vectors are kept for the repository's code from the current model."""
+    embedder = get_embedder()
+    if embedder is None:
+        return 0
+    return await mongo.embeddings().count_documents(
+        {"repo": repo_full_name, "kind": EmbeddingKind.CODE, "model": embedder.model},
+    )
+
+
 async def nearest_code(repo_full_name: str, vector: list[float], limit: int) -> list[tuple[str, float]]:
     """The `(graph node id, score)` of the repository's code closest in meaning to `vector`, closest first."""
     embedder = get_embedder()

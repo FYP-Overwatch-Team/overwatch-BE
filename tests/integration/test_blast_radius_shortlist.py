@@ -162,3 +162,36 @@ def test_take_in_turn_skips_repeats_and_stops_at_the_size():
     picked = shortlists.take_in_turn([["a", "b", "c"], ["a", "d"], []], keep={"a", "b", "c", "d"}, size=3)
 
     assert picked == ["a", "d", "b"]
+
+
+async def test_similar_for_many_files_finds_what_similar_finds_for_each(graph_store, fake_embedder):
+    await vector("export.py", [1.0, 0.0, 1.0])
+    await vector("pdf.py#render", [1.0, 0.0, 0.9])  # only a function's vector: it speaks for its file
+    await vector("billing.py", [0.0, 1.0, 0.0])
+    await vector("csv.py", [0.9, 0.2, 1.0])
+    await mongo.embeddings().insert_one({  # written before vectors were packed, and empty: reads like nothing
+        "repo": REPO, "kind": "code", "ref_id": f"{REPO}:blank.py", "model": "fake/embedder", "vector": [0.0] * 8,
+    })
+
+    many = await shortlists.similar_many(REPO, ["export.py", "billing.py", "csv.py", "blank.py", "gone.py", "csv.py"])
+
+    assert set(many) == {"export.py", "csv.py"}  # billing.py and blank.py read like nothing; gone.py has no vector
+    for path in ("export.py", "billing.py", "csv.py", "blank.py"):
+        one = await shortlists.similar(REPO, path)
+        assert list(many.get(path, {})) == list(one)  # the same files, closest first
+        assert many.get(path, {}) == pytest.approx(one)
+
+
+async def test_similar_for_many_files_keeps_to_the_same_number_of_nearest(graph_store, fake_embedder, monkeypatch):
+    monkeypatch.setattr(shortlists, "PER_SOURCE", 2)  # the file itself and its closest
+    await vector("export.py", [1.0, 0.0, 1.0])
+    await vector("pdf.py", [1.0, 0.0, 0.9])
+    await vector("csv.py", [0.9, 0.3, 1.0])
+
+    many = await shortlists.similar_many(REPO, ["export.py"])
+
+    assert list(many["export.py"]) == list(await shortlists.similar(REPO, "export.py")) == ["pdf.py"]
+
+
+async def test_similar_for_many_files_without_embeddings_is_empty():
+    assert await shortlists.similar_many(REPO, ["export.py"]) == {}

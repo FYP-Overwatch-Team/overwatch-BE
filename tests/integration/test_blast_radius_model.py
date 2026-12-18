@@ -24,21 +24,15 @@ T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class StandIn:
-    """Scores the opposite of the rules (least shared history first); says folder sharing lifted each file."""
+    """Scores the opposite of the rules (least shared history first)."""
 
-    def predict(self, rows, pred_contrib: bool = False):
-        rows = numpy.asarray(rows)
-        if pred_contrib:
-            lifts = numpy.zeros((len(rows), len(FACT_NAMES) + 1))
-            lifts[:, FACT_NAMES.index("same_folder")] = 0.5
-            lifts[:, FACT_NAMES.index("co_changes")] = -0.2
-            return lifts
-        return -rows[:, FACT_NAMES.index("together_share")]
+    def predict(self, rows):
+        return -numpy.asarray(rows)[:, FACT_NAMES.index("together_share")]
 
 
 def fits(result, competing: list | None = None):
     """A stand-in for `model.fit_isolated` returning `result`, noting the current model it was sent."""
-    async def fit_isolated(_ordered, _code_map, *, max_files, current, keep_alive=None):
+    async def fit_isolated(_ordered, _code_map, *, max_files, current, similar=None, keep_alive=None):
         if competing is not None:
             competing.append(current)
         return result
@@ -81,18 +75,16 @@ async def test_a_repo_with_a_model_in_use_is_ranked_by_it(client, ready, blast_r
     assert paths.index("models.py") < paths.index("service.py")  # the stand-in's order, not the rules'
     service_py = next(item for item in body["files"] if item["path"] == "service.py")
     assert service_py["together_share"] == 0.75
-    assert service_py["reasons"][0] == "Changed with it in 6 of its 8 commits"
-    assert service_py["reasons"][-1] == "Weighed most: being in the same folder"
+    assert service_py["reasons"] == ["Changed in 6 of the 8 commits to api.py"]  # facts only, no model talk
 
 
 async def test_how_long_since_is_measured_from_the_newest_counted_commit(client, ready, blast_radius_on, monkeypatch):  # noqa: F811
     seen = []
 
     class Watching(StandIn):
-        def predict(self, rows, pred_contrib: bool = False):
-            if not pred_contrib:
-                seen.extend(numpy.asarray(rows)[:, FACT_NAMES.index("days_since_together")])
-            return super().predict(rows, pred_contrib)
+        def predict(self, rows):
+            seen.extend(numpy.asarray(rows)[:, FACT_NAMES.index("days_since_together")])
+            return super().predict(rows)
 
     async def active(_repo):
         return Watching()
@@ -138,17 +130,6 @@ async def test_without_lightgbm_nothing_is_trained_or_used(monkeypatch):
     assert await model.train_if_due(REPO) == {"outcome": "lightgbm_unavailable"}
 
 
-def test_the_reason_names_only_facts_that_lifted_the_file():
-    lift = [0.0] * (len(FACT_NAMES) + 1)
-    lift[FACT_NAMES.index("together_share")] = 0.9
-    lift[FACT_NAMES.index("code_ties")] = 0.3
-    lift[FACT_NAMES.index("same_folder")] = 0.1
-    lift[FACT_NAMES.index("name_overlap")] = -2.0
-
-    assert model._weighed(lift) == ("Weighed most: how often it changes when this file does and how many code links they share",)
-    assert model._weighed([0.0] * (len(FACT_NAMES) + 1)) == ()
-
-
 # --- when to train ----------------------------------------------------------------------
 
 
@@ -191,6 +172,61 @@ async def test_a_model_is_retrained_after_enough_new_commits_or_new_facts(
     else:
         assert outcome == {"outcome": "up_to_date", "status": "rejected", "new_commits": 50}
         assert trained == []
+
+
+@pytest.mark.parametrize(("trained_with", "now", "due"), [
+    (None, 0, False),  # no vectors, then or now: nothing new to learn from
+    (0, 49, False),  # a handful: too few to matter
+    (0, 50, True),  # the first vectors came in
+    (400, 599, False),  # less than half as many again
+    (400, 600, True),
+])
+async def test_a_model_is_retrained_once_many_more_files_have_vectors(
+    lightgbm_present, fake_embedder, monkeypatch, trained_with, now, due,
+):
+    await mongo.co_change_state().insert_one({"_id": REPO, "status": "ready", "commits": 900})
+    trained = []
+
+    async def train(repo, *, history_commits, **_):
+        trained.append(history_commits)
+        return {"outcome": "trained"}
+
+    monkeypatch.setattr(model, "train", train)
+    await store_model(history_commits=900, **({} if trained_with is None else {"code_vectors": trained_with}))
+    if now:
+        await mongo.embeddings().insert_many([
+            {"repo": REPO, "kind": "code", "ref_id": f"{REPO}:f{index}.py", "model": "fake/embedder", "vector": [1.0]}
+            for index in range(now)
+        ])
+
+    await model.train_if_due(REPO)
+
+    assert trained == ([900] if due else [])
+
+
+async def test_training_is_given_the_code_alike_and_notes_the_vectors_it_had(
+    source, lightgbm_present, fake_embedder, monkeypatch,  # noqa: F811
+):
+    for _ in range(3):
+        change(source, "api.py", "service.py")
+    await blast_radius.update(REPO, "token")
+    await mongo.embeddings().insert_many([
+        {"repo": REPO, "kind": "code", "ref_id": f"{REPO}:{path}", "model": "fake/embedder", "vector": vector}
+        for path, vector in (("api.py", [1.0, 0.0]), ("service.py", [0.9, 0.1]), ("api.py#handler", [0.0, 1.0]))
+    ])
+    given = []
+
+    async def fit_isolated(_ordered, _code_map, *, max_files, current, similar=None, keep_alive=None):
+        given.append(similar)
+        return fitted_with({"model": 0.45, "history first": 0.40, "code first": 0.30})
+
+    monkeypatch.setattr(model, "fit_isolated", fit_isolated)
+
+    await model.train(REPO)
+
+    assert list(given[0]) == ["api.py", "service.py"]
+    assert given[0]["api.py"] == {"service.py": pytest.approx(0.9939, abs=1e-3)}  # its own function doesn't count
+    assert (await mongo.ranking_models().find_one({"_id": REPO}))["code_vectors"] == 3
 
 
 async def test_a_recount_doesnt_hold_back_retraining(lightgbm_present, monkeypatch):
@@ -317,7 +353,7 @@ def test_a_current_model_that_wont_load_doesnt_compete(monkeypatch):
     monkeypatch.setattr(model, "_booster", unreadable)
     monkeypatch.setattr(model, "fit", lambda *_args, current, **_kw: competing.append(current))
 
-    model._fit_from_text([], {}, max_files=50, current="not a model")
+    model._fit_from_text([], {}, {}, max_files=50, current="not a model")
 
     assert competing == [None]
 
@@ -424,7 +460,7 @@ def test_a_trained_model_ranks_and_explains_its_picks():
 
     assert [item.candidate.path for item in ranked][0] == "pkg/m1/service.py"
     assert len(ranked) == 2
-    assert ranked[0].reasons[-1].startswith("Weighed most: ")
+    assert ranked[0].reasons[0] == "Changed in 20 of the 25 commits to api.py"
 
 
 @needs_lightgbm
@@ -437,12 +473,28 @@ def test_a_retrain_scores_the_current_model_on_the_same_questions():
 
 
 @needs_lightgbm
+def test_training_replays_the_code_alike(monkeypatch):
+    seen = []
+    real = replay.questions
+
+    def questions(*args, similar, **kwargs):
+        seen.append(similar)
+        return real(*args, similar=similar, **kwargs)
+
+    monkeypatch.setattr(replay, "questions", questions)
+    similar = {"pkg/m1/api.py": {"pkg/m1/service.py": 0.8}}
+
+    assert model.fit(history_with_modules(), {}, max_files=50, similar=similar) is not None
+    assert seen == [similar]
+
+
+@needs_lightgbm
 def test_too_short_a_history_gives_no_model():
     assert model.fit(history_with_modules(20), {}, max_files=50) is None
 
 
 @needs_lightgbm
-async def test_a_real_history_trains_a_model_the_api_can_load(source, monkeypatch):  # noqa: F811
+async def test_a_real_history_trains_a_model_the_api_can_load(source, fake_embedder, monkeypatch):  # noqa: F811
     monkeypatch.setenv("BLAST_RADIUS_MODEL_MIN_COMMITS", "10")
     get_settings.cache_clear()
     # training runs in a worker process, which sees none of this test's patches: enough history for real defaults
@@ -450,12 +502,18 @@ async def test_a_real_history_trains_a_model_the_api_can_load(source, monkeypatc
         module = f"m{index % 4}"
         change(source, f"{module}/api.py", f"{module}/service.py", *(["shared.py"] if index % 4 == 0 else []))
     await blast_radius.update(REPO, "token")
+    await mongo.embeddings().insert_many([  # the code alike goes to the worker with the rest
+        {"repo": REPO, "kind": "code", "ref_id": f"{REPO}:m{index}/{name}.py", "model": "fake/embedder",
+         "vector": [1.0, float(index), 0.5 if name == "api" else 0.0]}
+        for index in range(4) for name in ("api", "service")
+    ])
 
     outcome = await model.train_if_due(REPO)
 
     assert outcome["outcome"] == "trained"
     record = await mongo.ranking_models().find_one({"_id": REPO})
     assert record["test_questions"] >= model.MIN_TEST_QUESTIONS and record["model"].startswith("tree")
+    assert record["code_vectors"] == 8
     await mongo.ranking_models().update_one({"_id": REPO}, {"$set": {"status": RankingModelStatus.ACTIVE}})
     booster = await model.active(REPO)
     assert booster is not None and await model.active(REPO) is booster  # loaded once

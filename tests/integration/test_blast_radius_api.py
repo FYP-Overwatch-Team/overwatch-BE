@@ -68,8 +68,8 @@ async def test_the_likeliest_files_come_first_with_their_reasons(client, ready, 
     service_py, _, util = body["files"]
     assert service_py["together_share"] == 0.75
     assert service_py["co_changes"] == 6
-    assert service_py["reasons"] == ["Changed with it in 6 of its 8 commits"]
-    assert (util["code_steps"], util["co_changes"], util["reasons"]) == (1, 0, ["Tied to it in code (1 link)"])
+    assert service_py["reasons"] == ["Changed in 6 of the 8 commits to api.py"]
+    assert (util["code_steps"], util["co_changes"], util["reasons"]) == (1, 0, ["Linked to api.py in code (1 link)"])
     assert all(f["on_diagram"] for f in body["files"])  # all code the indexer parsed
 
 

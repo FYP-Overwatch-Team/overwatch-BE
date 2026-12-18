@@ -63,7 +63,7 @@ async def test_it_lists_the_files_likely_to_change_with_their_reasons(client, to
     assert result["commits_with_this_file"] == 8
     first = result["files"][0]
     assert first == {"path": "service.py", "changed_together": "75%",
-                     "reasons": ["Changed with it in 6 of its 8 commits"]}
+                     "reasons": ["Changed in 6 of the 8 commits to api.py"]}
     assert {item["path"] for item in result["files"]} == {"service.py", "models.py", "util.py"}
     assert result["workspace"] == "Acme" and result["note"]
 

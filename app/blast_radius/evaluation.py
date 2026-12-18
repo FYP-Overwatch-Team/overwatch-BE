@@ -48,7 +48,10 @@ def split_by_time(questions: Sequence[Question], *, test_share: float = 0.2) -> 
 
 def history_first(question: Question) -> list[int]:
     """The served rule (see `ranking`): share of the file's commits, then code closeness, then likeness."""
-    ranked = ranking.rank(list(question.candidates), changes=question.changed_commits, limit=len(question.candidates))
+    ranked = ranking.rank(
+        list(question.candidates), changed=question.changed, changes=question.changed_commits,
+        limit=len(question.candidates),
+    )
     position = {candidate.path: index for index, candidate in enumerate(question.candidates)}
     return [position[item.candidate.path] for item in ranked]
 

@@ -39,30 +39,6 @@ FACT_NAMES = (
     "name_overlap",          # share of name words the two have in common (users.py, test_users.py)
 )
 
-#: each fact in words, for saying which facts made a model rank a file high
-FACT_LABELS = {
-    "co_changes": "how often they changed together",
-    "together_share": "how often it changes when this file does",
-    "reverse_share": "how often this file changes when it does",
-    "changed_commits": "how often this file changes",
-    "candidate_commits": "how often it changes",
-    "days_since_together": "how recently they changed together",
-    "days_since_candidate_changed": "how recently it changed",
-    "code_steps": "how close it is in code",
-    "code_ties": "how many code links they share",
-    "similarity": "how alike their code reads",
-    "found_by_code": "a code link between them",
-    "found_by_history": "a shared change history",
-    "found_by_meaning": "code that reads alike",
-    "same_folder": "being in the same folder",
-    "folder_distance": "how near their folders are",
-    "same_top_folder": "being in the same part of the repo",
-    "same_extension": "being the same kind of file",
-    "candidate_is_test": "whether it is a test",
-    "changed_is_test": "whether this file is a test",
-    "name_overlap": "names that share words",
-}
-
 _NAN = float("nan")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|_test\.[^/.]+$|\.(test|spec)\.[^/.]+$")

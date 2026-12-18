@@ -27,15 +27,15 @@ class Ranked:
     reasons: tuple[str, ...]
 
 
-def rank(candidates: list[Candidate], *, changes: int, limit: int) -> list[Ranked]:
-    """The `limit` files most likely to change with a file that itself changed in `changes` counted commits."""
+def rank(candidates: list[Candidate], *, changed: str, changes: int, limit: int) -> list[Ranked]:
+    """The `limit` files most likely to change with `changed`, which itself changed in `changes` counted commits."""
     ordered = sorted(candidates, key=lambda candidate: (
         -together_share(candidate, changes),
         -_CODE_TIER.get(candidate.code_steps, 0),
         -(candidate.similarity or 0.0),
         candidate.path,
     ))
-    return [Ranked(candidate, together_share(candidate, changes), reasons(candidate, changes))
+    return [Ranked(candidate, together_share(candidate, changes), reasons(candidate, changed, changes))
             for candidate in ordered[:limit]]
 
 
@@ -44,16 +44,35 @@ def together_share(candidate: Candidate, changes: int) -> float:
     return min(candidate.co_changes / changes, 1.0) if changes else 0.0
 
 
-def reasons(candidate: Candidate, changes: int) -> tuple[str, ...]:
-    """What's known about a candidate, in words; the same whichever ranking put it there."""
+def reasons(candidate: Candidate, changed: str, changes: int) -> tuple[str, ...]:
+    """What's known about a candidate, in words naming `changed` by its file name; the same whichever ranking put it there.
+
+    Facts only, no scores: the list's order says how likely each file is, the reasons say why.
+    """
+    name = file_name(changed)
     said = []
     if candidate.co_changes:
-        said.append(f"Changed with it in {candidate.co_changes} of its {changes} commits")
+        said.append(_together(candidate.co_changes, changes, name))
     if candidate.code_steps == 1:
         links = "link" if candidate.code_ties == 1 else "links"
-        said.append(f"Tied to it in code ({candidate.code_ties} {links})")
+        said.append(f"Linked to {name} in code ({candidate.code_ties} {links})")
     elif candidate.code_steps == 2:
-        said.append("Tied to it in code through another file")
+        said.append(f"Linked to {name} in code through one other file")
     if candidate.similarity is not None:
-        said.append(f"Its code reads alike ({candidate.similarity:.2f})")
+        said.append(f"Its code is similar to {name} ({candidate.similarity:.2f} out of 1)")
     return tuple(said)
+
+
+def file_name(path: str) -> str:
+    """The last part of a repo path: `app/db/mongo.py` is `mongo.py`."""
+    return path.rsplit("/", 1)[-1]
+
+
+def _together(co_changes: int, changes: int, name: str) -> str:
+    if changes <= 0:  # counts older than the file's own total (mid-recount): say only what's known
+        return f"Changed with {name} in {co_changes} {'commit' if co_changes == 1 else 'commits'}"
+    if changes == 1:
+        return f"Changed in the only commit to {name}"
+    if co_changes >= changes:
+        return f"Changed in all {changes} commits to {name}"
+    return f"Changed in {co_changes} of the {changes} commits to {name}"

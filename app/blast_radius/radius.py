@@ -69,7 +69,7 @@ async def _rank(
             )
     except Exception:
         logger.exception("blast_radius_model_failed", repo=repo_full_name)
-    return BlastRadiusMethod.RULES, ranking.rank(candidates, changes=changed_history.commits, limit=limit)
+    return BlastRadiusMethod.RULES, ranking.rank(candidates, changed=path, changes=changed_history.commits, limit=limit)
 
 
 async def _histories(repo_full_name: str, paths: list[str]) -> dict[str, FileHistory]:
