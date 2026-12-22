@@ -83,6 +83,10 @@ async def _index(repo_full_name: str, *, full: bool) -> None:
     workdir = await checkout.update(repo_full_name, token)
     version = await git_cli.current_commit(workdir)
 
+    if full:
+        # a full index clears the graph before writing it; stopped in between, the stored facts still
+        # describe the old one, so the next index must rebuild rather than diff against what's gone
+        await repository.update_all(repo_full_name, {"graph_build_version": None})
     pipeline = IndexingPipeline(get_facts_store(), get_knowledge_graph_store())
     result = await pipeline.index(repo_full_name, workdir, version, full=full)
 
