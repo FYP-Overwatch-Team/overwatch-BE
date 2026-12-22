@@ -19,7 +19,7 @@ import httpx
 from app.core.config import get_settings
 from app.core.constants import McpScope, OAuthRegistration
 from app.core.rate_limit import Limit, allow
-from app.core.security import hash_token
+from app.core.security import hash_token, same_secret
 from app.core.time import utcnow
 from app.db import mongo
 from app.mcp import grants
@@ -244,7 +244,7 @@ async def tokens(form: dict[str, str]) -> dict:
     )
     if request is None or request["client_id"] != client_id or request["redirect_uri"] != form.get("redirect_uri"):
         raise OAuthError("invalid_grant", "the code is wrong, used or expired")
-    if not secrets.compare_digest(_challenge(form.get("code_verifier", "")), request["code_challenge"]):
+    if not same_secret(_challenge(form.get("code_verifier", "")), request["code_challenge"]):
         raise OAuthError("invalid_grant", "code_verifier doesn't match the code_challenge")
     if form.get("resource") and form["resource"].rstrip("/") != get_settings().mcp_url:
         raise OAuthError("invalid_target", "tokens are only issued for this MCP server")

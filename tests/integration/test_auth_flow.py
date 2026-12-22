@@ -3,6 +3,7 @@ import hashlib
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 import respx
 from httpx import Response
 
@@ -86,9 +87,10 @@ async def test_full_login_flow_issues_jwt_and_refresh_cookie(client):
     assert me.json()["data"]["github_login"] == "octocat"
 
 
-async def test_state_mismatch_redirects_with_error(client):
+@pytest.mark.parametrize("state", ["wrong-state", "é"])
+async def test_state_mismatch_redirects_with_error(client, state):
     await _start_login(client)
-    resp = await client.get("/auth/github/callback?code=x&state=wrong-state")
+    resp = await client.get("/auth/github/callback", params={"code": "x", "state": state})
     assert resp.status_code == 307
     assert resp.headers["location"].endswith("/sign-in?error=oauth_state_mismatch")
     assert "overwatch_refresh" not in client.cookies

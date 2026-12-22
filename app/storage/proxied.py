@@ -5,6 +5,7 @@ import hmac
 import time
 
 from app.core.config import get_settings
+from app.core.security import same_secret
 from app.storage.store import UploadTarget
 
 
@@ -14,7 +15,7 @@ def _signature(attachment_id: str, expires: int) -> str:
 
 
 def valid_signature(attachment_id: str, expires: int, signature: str) -> bool:
-    return expires > time.time() and hmac.compare_digest(_signature(attachment_id, expires), signature)
+    return expires > time.time() and same_secret(signature, _signature(attachment_id, expires))
 
 
 class ThroughApi:

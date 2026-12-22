@@ -92,6 +92,12 @@ async def test_missing_signature_is_rejected(client):
     assert resp.status_code == 401
 
 
+async def test_a_signature_outside_ascii_is_rejected(client):
+    signature = "sha256=é".encode()
+    resp = await client.post("/webhooks/github", content=b"{}", headers={"x-github-event": "push", "x-hub-signature-256": signature})
+    assert resp.status_code == 401
+
+
 async def test_a_redelivery_is_processed_once(client, scheduled):
     await connect("alice")
     first = await deliver(client, "push", push_payload(), delivery="dup-42")

@@ -64,8 +64,9 @@ async def test_a_link_needs_a_valid_unexpired_signature(client):
 
     tampered = await client.get(f"{parts.path}?{parts.query.replace('signature=', 'signature=0')}")
     expired = await client.get(f"{parts.path}?expires=1&signature=abc")
+    outside_ascii = await client.get(f"{parts.path}?{parts.query}é")
 
-    assert (tampered.status_code, expired.status_code) == (404, 404)
+    assert (tampered.status_code, expired.status_code, outside_ascii.status_code) == (404, 404, 404)
 
 
 async def test_completing_before_the_file_arrives_is_refused(client):
