@@ -8,7 +8,7 @@ Bot tokens don't expire (unless the app opts into rotation), so there's nothing 
 import httpx
 import structlog
 
-from app.connectors.oauth import OAuthConfig, http
+from app.connectors.oauth import OAuthConfig, send
 from app.connectors.ports import AuthBackend
 from app.core.constants import ConnectionStatus, Provider
 from app.core.exceptions import ExternalServiceError, ForbiddenError, UnauthorizedError
@@ -50,7 +50,7 @@ MAX_CHANNEL_PAGES = 50
 
 class SlackAdapter:
     async def resolve_account(self, access_token: str, known_site_id: str | None = None) -> dict:
-        resp = await http.post(f"{API_BASE}/auth.test", headers={"Authorization": f"Bearer {access_token}"})
+        resp = await send(OAUTH.provider, "POST", f"{API_BASE}/auth.test", headers={"Authorization": f"Bearer {access_token}"})
         log_call(logger, "slack_api_call", "POST", "/api/auth.test", resp)
         body = _read(resp, "auth.test")
         if not body.get("ok"):
