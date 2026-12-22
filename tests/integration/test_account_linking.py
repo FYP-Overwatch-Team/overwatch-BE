@@ -140,6 +140,48 @@ async def test_proving_another_accounts_email_merges_it_in(client, outbox):
     assert any("merged" in mail.subject for mail in outbox.to(EMAIL))
 
 
+async def test_a_merge_moves_decisions_their_discussion_and_ai_records(client, outbox):
+    ada = auth_headers(await verified_account(client, outbox))
+    ada_id = ada["X-Workspace-Id"]
+    alice = await user(client, "alice")
+    acme = await team(client, alice)
+    await join(client, alice, ada, acme, role="admin")
+    here = {"workspace_id": acme}
+    await mongo.decisions().insert_one({
+        **here, "_id": "decision-1", "owner_id": ada_id, "created_by": ada_id,
+        "history": [{"by": ada_id}, {"by": "id-carol"}, {"by": ada_id}],
+        "evidence": [{"added_by": "id-carol"}, {"added_by": ada_id}],
+    })
+    await mongo.decision_comments().insert_one({
+        **here, "_id": "comment-1", "decision_id": "decision-1", "client_id": "sent-1", "author": {"id": ada_id, "name": "Ada"},
+        "reactions": [
+            {"emoji": "👍", "user_ids": [ada_id, "id-alice"]},
+            {"emoji": "🎉", "user_ids": ["id-carol", ada_id]},
+        ],
+    })
+    plain = {
+        mongo.decision_attachments: "created_by", mongo.chat_questions: "acted_by", mongo.chat_proposals: "user_id",
+        mongo.mcp_grants: "user_id", mongo.oauth_requests: "user_id", mongo.llm_usage: "user_id", mongo.ai_actions: "user_id",
+    }
+    for collection, field in plain.items():
+        await collection().insert_one({**here, "_id": "row-1", field: ada_id})
+
+    await prove_email(client, outbox, alice)
+    assert (await client.post("/me/merge", json={}, headers=bearer(alice))).status_code == 200
+
+    await no_references_to(ada_id)
+    decision = await mongo.decisions().find_one({"_id": "decision-1"})
+    assert (decision["owner_id"], decision["created_by"]) == ("id-alice", "id-alice")
+    assert [entry["by"] for entry in decision["history"]] == ["id-alice", "id-carol", "id-alice"]
+    assert [entry["added_by"] for entry in decision["evidence"]] == ["id-carol", "id-alice"]
+    comment = await mongo.decision_comments().find_one({"_id": "comment-1"})
+    assert comment["author"]["id"] == "id-alice"
+    # a reaction both accounts left counts once
+    assert [reaction["user_ids"] for reaction in comment["reactions"]] == [["id-alice"], ["id-carol", "id-alice"]]
+    for collection, field in plain.items():
+        assert (await collection().find_one({"_id": "row-1"}))[field] == "id-alice", collection.__name__
+
+
 async def test_connecting_a_github_account_that_has_its_own_account_offers_a_merge(client, outbox):
     await login(client)  # octocat signs in with GitHub first
     octocat = await mongo.users().find_one({"github_id": PROFILE["id"]})
