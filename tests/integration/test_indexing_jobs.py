@@ -278,3 +278,23 @@ async def test_a_graph_with_no_recorded_shape_is_rebuilt(record_pipeline_full_fl
     await _insert_repo()
     await jobs._index(REPO, full=False)
     assert record_pipeline_full_flag == [True]
+
+
+async def test_a_changed_alias_table_relinks_files_that_didnt_change(monkeypatch, tmp_path, graph_store):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "util.ts").write_text("export function helper() { return 1; }\n")
+    (tmp_path / "app.ts").write_text('import { helper } from "@/util";\nhelper();\n')
+    _stub_checkout(monkeypatch, tmp_path)
+    await _insert_repo()
+    await jobs.run_index(REPO, full=True)
+    imported = (f"{REPO}:app.ts", f"{REPO}:src/util.ts", "IMPORTS")
+    assert imported not in _edges(graph_store)
+
+    (tmp_path / "tsconfig.json").write_text('{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}')
+    await jobs.run_index(REPO)
+
+    assert imported in _edges(graph_store)
+
+
+def _edges(graph_store) -> set[tuple[str, str, str]]:
+    return {(edge["source"], edge["target"], edge["type"]) for edge in graph_store.edges.values()}

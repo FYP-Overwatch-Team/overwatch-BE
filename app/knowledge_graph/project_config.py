@@ -13,6 +13,7 @@ files are size-capped, `extends` chains are depth-capped, and every referenced
 path must resolve inside the checkout.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -93,6 +94,11 @@ def load(root: Path) -> ProjectConfig:
         workspace_packages=packages,
         ts_scopes=scopes,
     )
+
+
+def fingerprint(root: Path) -> str:
+    """Changes whenever imports may resolve differently, though no source file did."""
+    return hashlib.sha256(repr(load(root)).encode()).hexdigest()
 
 
 # --------------------------------------------------------------------------

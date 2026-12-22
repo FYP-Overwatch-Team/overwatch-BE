@@ -27,6 +27,7 @@ from app.embeddings import code as code_embeddings
 from app.github import checkout, repository
 from app.integrations import git_cli
 from app.integrations.github_app import InstallationGone, get_github_app
+from app.knowledge_graph import project_config
 from app.knowledge_graph.build import GRAPH_BUILD_VERSION
 from app.knowledge_graph.pipeline import IndexingPipeline
 from app.services.facts_repository import get_facts_store
@@ -82,6 +83,12 @@ async def _index(repo_full_name: str, *, full: bool) -> None:
         raise
     workdir = await checkout.update(repo_full_name, token)
     version = await git_cli.current_commit(workdir)
+    # a diff compares two graphs linked with today's settings, so files that only link differently would keep
+    # their old edges; a graph indexed before this was recorded is left until its settings next change
+    config = await asyncio.to_thread(project_config.fingerprint, workdir)
+    if repo.get("graph_config", config) != config and not full:
+        logger.info("graph_rebuild_forced", repo=repo_full_name, reason="project_config_changed")
+        full = True
 
     pipeline = IndexingPipeline(get_facts_store(), get_knowledge_graph_store())
     result = await pipeline.index(repo_full_name, workdir, version, full=full)
@@ -89,6 +96,7 @@ async def _index(repo_full_name: str, *, full: bool) -> None:
     await repository.update_all(repo_full_name, {
         "graph_version": result.version,
         "graph_build_version": result.build_version,
+        "graph_config": config,
         "graph_stats": result.as_stats_document(),
         "indexed_at": utcnow(),
     })
