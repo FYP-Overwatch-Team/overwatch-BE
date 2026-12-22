@@ -296,7 +296,9 @@ async def allowed_types(member: dict, item_id: str) -> dict:
     return {"type_ids": [type_id for type_id in ids if type_id]}
 
 
-async def _rank_between(scope: dict, column_id: str, before_id: str | None, after_id: str | None, item_id: str) -> float:
+async def _rank_between(
+    scope: dict, column_id: str, before_id: str | None, after_id: str | None, item_id: str, *, renumbered: bool = False,
+) -> float:
     """A rank between the cards it was dropped between.
 
     With one neighbour, the other is whatever actually follows (or precedes) it in the column,
@@ -310,9 +312,10 @@ async def _rank_between(scope: dict, column_id: str, before_id: str | None, afte
     elif after is not None and before is None:
         before = await repository.adjacent_rank(scope, column_id, after, after=False, exclude_id=item_id)
     if before is not None and after is not None:
-        if abs(after - before) < MIN_RANK_GAP:
+        # once at most: cards someone has since moved to another column stay as close as they were
+        if abs(after - before) < MIN_RANK_GAP and not renumbered:
             await repository.renumber_column(scope, column_id)
-            return await _rank_between(scope, column_id, before_id, after_id, item_id)
+            return await _rank_between(scope, column_id, before_id, after_id, item_id, renumbered=True)
         return (before + after) / 2
     if before is not None:
         return before + 1

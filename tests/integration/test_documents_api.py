@@ -58,6 +58,23 @@ async def test_ranks_are_spread_out_again_when_midpoints_run_out(client):
     assert await titles(client, headers) == ["A", "Mid", "B"]
 
 
+async def test_placing_a_node_by_an_order_that_has_since_changed(client):
+    headers = auth_headers(await login(client))
+    a = await create(client, headers, title="A")
+    b = await create(client, headers, title="B")
+    folder = await create(client, headers, kind="folder", title="Folder")
+    elsewhere = [await create(client, headers, title=title, parent_id=folder["id"]) for title in ("X", "Y")]
+    for index, node in enumerate(elsewhere):
+        await mongo.documents().update_one({"_id": node["id"]}, {"$set": {"rank": 1 + index * 1e-9}})
+
+    # the two were swapped in another tab
+    await create(client, headers, title="Mid", before_id=b["id"], after_id=a["id"])
+    assert await titles(client, headers) == ["A", "Mid", "B", "Folder"]
+    # both were moved to a folder, where spreading out this one can't separate them
+    await create(client, headers, title="Late", before_id=elsewhere[0]["id"], after_id=elsewhere[1]["id"])
+    assert "Late" in await titles(client, headers)
+
+
 async def test_a_stale_save_is_refused_and_changes_nothing(client):
     headers = auth_headers(await login(client))
     page = await create(client, headers, title="Plan")
