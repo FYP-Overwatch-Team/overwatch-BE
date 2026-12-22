@@ -17,6 +17,14 @@ async def test_refresh_rejection_means_reauth():
             await GitHubApp().refresh_user_token("ghr_old")
 
 
+@pytest.mark.parametrize("outage", [Response(503), Response(429), httpx.ConnectError("down")])
+async def test_an_outage_during_refresh_isnt_a_rejection(outage):
+    with respx.mock as router:
+        router.post(TOKEN_URL).mock(side_effect=[outage])
+        with pytest.raises(ExternalServiceError):
+            await GitHubApp().refresh_user_token("ghr_old")
+
+
 async def test_refresh_sends_grant_type_and_client_credentials():
     with respx.mock as router:
         route = router.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "ghu_new"}))

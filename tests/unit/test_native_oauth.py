@@ -61,6 +61,21 @@ async def test_rejected_refresh_marks_needs_reauth_and_fails_fast_after():
         await auth.request(CONN, "GET", API_URL)
 
 
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_an_outage_during_refresh_keeps_the_connection(status):
+    await seed_tokens(expires_in_seconds=0)
+    with respx.mock as router:
+        router.post(TOKEN_URL).mock(side_effect=[
+            Response(status), Response(200, json={"access_token": "new-access", "refresh_token": "rotated", "expires_in": 3600}),
+        ])
+        api = router.get(API_URL).mock(return_value=Response(200, json={}))
+        with pytest.raises(ExternalServiceError):
+            await auth.request(CONN, "GET", API_URL)
+        assert (await oauth_tokens.get("ws-1", "atlassian"))["status"] == "active"
+        await auth.request(CONN, "GET", API_URL)
+    assert bearer(api) == "Bearer new-access"
+
+
 async def test_a_revoked_token_needs_reauth():
     await seed_tokens(expires_in_seconds=3600)
     with respx.mock as router:

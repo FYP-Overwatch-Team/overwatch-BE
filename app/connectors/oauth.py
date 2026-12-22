@@ -81,6 +81,9 @@ class OAuth2Flow:
         else:
             resp = await http.post(self.config.token_url, json={**payload, "client_id": client_id, "client_secret": client_secret})
         log_call(logger, f"{self.config.provider}_api_call", "POST", "/oauth/token", resp)
+        if resp.status_code == 429 or resp.is_server_error:
+            # an outage says nothing about the refresh token, which stays good for the next try
+            raise ExternalServiceError(f"{self.config.provider} token request failed with {resp.status_code}")
         if resp.status_code != 200:
             if payload["grant_type"] == "refresh_token":
                 raise UnauthorizedError(
