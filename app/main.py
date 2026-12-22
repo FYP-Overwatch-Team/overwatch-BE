@@ -32,6 +32,7 @@ from app.slack.events import router as slack_events_router
 from app.slack.interactions import router as slack_interactions_router
 from app.slack.router import router as slack_router
 from app.link_previews.router import router as link_previews_router
+from app.meetings.router import router as meetings_router
 from app.onboarding.router import router as onboarding_router
 from app.mcp import server as mcp_server
 from app.mcp.router import router as ai_tools_router
@@ -250,6 +251,7 @@ def create_app(manage_db: bool = True) -> FastAPI:
     app.include_router(comments_router)
     app.include_router(documents_router)
     app.include_router(decisions_router)
+    app.include_router(meetings_router)
     app.include_router(attachments_router)
     app.include_router(link_previews_router)
     app.include_router(chat_router)
