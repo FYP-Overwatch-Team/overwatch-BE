@@ -23,7 +23,7 @@ from app.core.exceptions import AppError, UnauthorizedError
 from app.core.responses import api_router
 from app.db import mongo, oauth_tokens
 from app.slack import cleanup, decisions, messages
-from app.slack.connections import live_workspace_ids
+from app.workspaces.repository import live_ids
 
 router = api_router(prefix="/webhooks/slack", tags=["webhooks"])
 logger = structlog.get_logger("app.slack")
@@ -139,7 +139,7 @@ async def _read_listeners(team_id: str) -> list[Listener]:
         )
     ]
     # a deleted workspace hears nothing more
-    workspace_ids = list(await live_workspace_ids(workspace_ids))
+    workspace_ids = list(await live_ids(workspace_ids))
     if not workspace_ids:
         return []
     channels: dict[str, set[str]] = {workspace_id: set() for workspace_id in workspace_ids}

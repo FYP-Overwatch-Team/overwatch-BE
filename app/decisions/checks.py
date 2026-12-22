@@ -37,6 +37,7 @@ from app.db import mongo
 from app.decisions import ai, leases, limits, mentions, overview, quotes, service
 from app.decisions.schemas import NOTE, QUOTE, ChangeCheckSettings, NewEvidence
 from app.embeddings import service as embeddings
+from app.workspaces.repository import live_ids
 
 logger = structlog.get_logger("app.decisions")
 
@@ -399,10 +400,10 @@ async def change_settings(workspace_id: str, body: ChangeCheckSettings) -> dict:
 
 
 async def run_due() -> None:
-    """Check every workspace with accepted decisions whose checks are on and due."""
+    """Check every live workspace with accepted decisions whose checks are on and due."""
     now = utcnow()
     settings = {doc["_id"]: doc async for doc in mongo.decision_check_settings().find()}
-    for workspace_id in await mongo.decisions().distinct("workspace_id", {"status": DecisionStatus.ACCEPTED}):
+    for workspace_id in await live_ids(await mongo.decisions().distinct("workspace_id", {"status": DecisionStatus.ACCEPTED})):
         doc = settings.get(workspace_id, {})
         every = timedelta(minutes=doc.get("interval_minutes", DecisionCheckInterval.HALF_HOUR))
         last = doc.get("last_run_at")

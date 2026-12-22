@@ -8,6 +8,7 @@ from pymongo import ReturnDocument
 from app.core.constants import ConnectionStatus, JobStatus
 from app.core.time import utcnow
 from app.db import mongo
+from app.workspaces.repository import live_ids
 
 ACTIVE = {"status": {"$ne": ConnectionStatus.DISCONNECTED}}
 
@@ -71,8 +72,11 @@ async def list_targets(workspace_id: str, provider: str | None = None) -> list[d
     return [doc async for doc in mongo.sync_targets().find(query).sort("connected_at", 1)]
 
 
-def all_targets():
-    return mongo.sync_targets().find(ACTIVE)
+async def all_targets() -> list[dict]:
+    """Every connected target the polling loops sync, across live workspaces."""
+    targets = [doc async for doc in mongo.sync_targets().find(ACTIVE)]
+    live = await live_ids({target["workspace_id"] for target in targets})
+    return [target for target in targets if target["workspace_id"] in live]
 
 
 async def add_target(workspace_id: str, provider: str, key: str, name: str | None) -> dict:
