@@ -193,6 +193,24 @@ async def test_moving_into_the_archived_folder_or_too_deep_is_refused(client):
     assert await crumbs(client, headers, inner["id"]) == ["F"]
 
 
+async def test_a_restored_archive_follows_a_folder_that_moved_meanwhile(client):
+    headers = auth_headers(await login(client))
+    top = await create(client, headers, kind="folder", title="Top")
+    folder = await create(client, headers, kind="folder", title="Folder", parent_id=top["id"])
+    child = await create(client, headers, kind="folder", title="Child", parent_id=folder["id"])
+    page = await create(client, headers, title="Page", parent_id=child["id"])
+    await archive(client, headers, child["id"])
+    await archive(client, headers, top["id"], children="move", move_to=None)
+
+    restored = (await client.post(f"/documents/{child['id']}/restore", headers=headers)).json()["data"]
+
+    assert [c["title"] for c in restored["breadcrumbs"]] == ["Folder"]
+    assert await crumbs(client, headers, page["id"]) == ["Folder", "Child"]
+    # archiving the folder takes what's inside with it, found by where it now sits
+    await archive(client, headers, folder["id"])
+    assert (await client.get(f"/documents/{page['id']}", headers=headers)).status_code == 404
+
+
 async def test_a_restored_archive_whose_folder_is_gone_returns_to_the_top_level(client):
     headers = auth_headers(await login(client))
     parent = await create(client, headers, kind="folder", title="Parent")

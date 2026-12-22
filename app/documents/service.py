@@ -302,14 +302,17 @@ async def restore(member: dict, node_id: str) -> dict:
         # the next sync would archive it again: it comes back once it's restored at the source
         raise ConflictError("Restore it at its source; it comes back here on the next sync", error_code="restore_at_source")
     parent_id = root["parent_id"]
-    if parent_id and not await repository.get(workspace_id, parent_id, summary=True):
+    parent = await repository.get(workspace_id, parent_id, summary=True) if parent_id else None
+    # the folder may have moved, or gone, while this was archived: only live nodes follow a move
+    ancestors = [*parent["ancestor_ids"], parent_id] if parent else []
+    if ancestors != root["ancestor_ids"]:
         group = {"workspace_id": workspace_id, "archive_root_id": node_id}
-        await repository.rebase(group, len(root["ancestor_ids"]), [], MAX_DEPTH)
+        await repository.rebase(group, len(root["ancestor_ids"]), ancestors, MAX_DEPTH)
+    if parent_id and not parent:
         last = await repository.adjacent_rank(workspace_id, None, None, after=False, exclude_id=None)
         await repository.place_children([node_id], None, 1.0 if last is None else last + 1)
-        parent_id = None
     await repository.restore(workspace_id, node_id)
-    if parent_id:
+    if parent:
         await repository.add_children(parent_id, 1)
     return await get(workspace_id, node_id)
 
