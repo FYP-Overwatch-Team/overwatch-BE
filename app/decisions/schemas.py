@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -171,7 +171,8 @@ class Dismissed(BaseModel):
 
 
 class SuggestRequest(BaseModel):
-    kind: EvidenceKind
+    #: chats and meetings are read their own way, with their own prompts
+    kind: Literal[EvidenceKind.WORK_ITEM, EvidenceKind.DOCUMENT]
     ref_id: str
 
 

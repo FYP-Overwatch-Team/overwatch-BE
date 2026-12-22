@@ -2,7 +2,8 @@ from fastapi import Depends, Query
 
 from app.api.deps import workspace_member
 from app.core.responses import WithMeta, api_router
-from app.meetings import service
+from app.decisions.schemas import Decision
+from app.meetings import decisions, service
 from app.meetings.schemas import Meeting, MeetingSummary, ShareMeeting
 
 router = api_router(prefix="/meetings", tags=["meetings"])
@@ -25,6 +26,12 @@ async def share_meeting(body: ShareMeeting, member: dict = Depends(workspace_mem
 @router.get("/{meeting_id}")
 async def get_meeting(meeting_id: str, member: dict = Depends(workspace_member())) -> Meeting:
     return await service.get(member["workspace_id"], meeting_id)
+
+
+@router.post("/{meeting_id}/decisions", status_code=201)
+async def find_decisions(meeting_id: str, member: dict = Depends(workspace_member())) -> list[Decision]:
+    """Ask the AI to draft the decisions a meeting reached, as proposals to review, and the questions it left open."""
+    return await decisions.find(member, meeting_id)
 
 
 @router.delete("/{meeting_id}")
