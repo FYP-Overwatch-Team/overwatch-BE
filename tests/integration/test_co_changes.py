@@ -29,6 +29,7 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setattr(git_cli, "remote_url", lambda _name: f"file://{src}")
     write(src, "README.md")
     commit_all(src, "first")  # a first commit is never counted
+    git(src, "config", "uploadpack.allowFilter", "true")  # as GitHub: a history copy comes without file contents
     return src
 
 
@@ -290,6 +291,18 @@ async def test_the_history_copy_is_kept_apart_from_the_checkout_and_has_no_file_
     copy = blast_radius.history_dir(REPO)
     assert copy.parent.name == "_history"
     assert (copy / "HEAD").exists() and not (copy / "api.py").exists()  # bare: no working files
+
+
+async def test_a_repo_with_a_mailmap_is_counted(source):
+    # git reads `.mailmap` for `git log` by default, and the history copy doesn't have its contents
+    write(source, ".mailmap")
+    commit_all(source, "tidy up author names")
+    change(source, "api.py", "service.py")
+
+    outcome = await blast_radius.update(REPO, "token")
+
+    assert outcome["outcome"] == "recounted"
+    assert await pairs() == {("api.py", "service.py"): 1}
 
 
 async def test_a_disconnected_repo_loses_its_counts_and_history_copy(source):

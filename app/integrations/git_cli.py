@@ -239,8 +239,9 @@ async def tracked_files(dest: Path, revision: str = "HEAD") -> list[str]:
 
 async def history_log(dest: Path, revisions: str, *, max_commits: int) -> str:
     """Raw `git log` of which files each non-merge commit changed, newest first; parsed by `blast_radius.history`."""
+    # --no-mailmap: git would otherwise open the repo's `.mailmap`, whose contents a history copy doesn't have
     return await run(
-        ["log", "--no-merges", "--raw", "--no-renames", "--no-abbrev", "-z", f"--max-count={max_commits}",
+        ["log", "--no-mailmap", "--no-merges", "--raw", "--no-renames", "--no-abbrev", "-z", f"--max-count={max_commits}",
          "--format=%x01%H %ct %P", revisions, "--"],
         cwd=dest,
     )
