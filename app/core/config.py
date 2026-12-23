@@ -140,7 +140,8 @@ class Settings(BaseSettings):
     # renames) and teaches nothing about which files belong together, and the most file pairs kept per repo
     co_change_history_max_commits: int = 3000
     co_change_max_files_per_commit: int = 50
-    co_change_pair_limit: int = 50_000
+    # room for every pair in 3000 commits of the largest repos tried (up to 116,000); a full repo takes about 50 MB
+    co_change_pair_limit: int = 150_000
     # once a repo nears its pair limit, pairs that changed together only once and not for this many days are
     # forgotten, so files new to the repo still find room
     co_change_prune_after_days: int = 180
