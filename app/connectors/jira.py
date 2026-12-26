@@ -564,7 +564,10 @@ class JiraAdapter:
             wanted = [status_id] if status_id in column["status_ids"] else column["status_ids"]
             target = next((by_status[s] for s in wanted if s in by_status), None)
         else:
-            target = next((r for r in reachable if r["status_category"] == column["status_category"]), None)
+            target = next((
+                r for r in reachable
+                if r["status_category"] == column["status_category"] and status_id in (None, r["status_id"])
+            ), None)
         if target is None:
             allowed = ", ".join(dict.fromkeys(r["status"] for r in reachable if r["status"])) or "nowhere"
             raise ConflictError(

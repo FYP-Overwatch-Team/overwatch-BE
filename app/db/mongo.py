@@ -178,6 +178,11 @@ def chat_proposals():
     return get_db()["chat_proposals"]
 
 
+def chat_moves():
+    """Tickets the AI chat moves between columns, one document per answer, with each ticket's outcome."""
+    return get_db()["chat_moves"]
+
+
 def decisions():
     """What a workspace decided, with the quoted passages it rests on and its status history."""
     return get_db()["decisions"]
@@ -424,6 +429,8 @@ async def ensure_indexes() -> None:
     await chat_conversations().create_index("expires_at", expireAfterSeconds=0)
     await chat_proposals().create_index("conversation_id")
     await chat_proposals().create_index("purge_at", expireAfterSeconds=0)
+    await chat_moves().create_index("conversation_id")
+    await chat_moves().create_index("purge_at", expireAfterSeconds=0)
     await usage_counters().create_index("expires_at", expireAfterSeconds=0)
     # the Decisions inbox, newest change first, and the decisions quoting one item or page
     await decisions().create_index([("workspace_id", 1), ("status", 1), ("updated_at", -1)])

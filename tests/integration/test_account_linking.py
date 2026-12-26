@@ -162,7 +162,7 @@ async def test_a_merge_moves_decisions_their_discussion_and_ai_records(client, o
         ],
     })
     plain = {
-        mongo.decision_attachments: "created_by", mongo.chat_questions: "acted_by", mongo.chat_proposals: "user_id",
+        mongo.decision_attachments: "created_by", mongo.chat_questions: "acted_by", mongo.chat_proposals: "user_id", mongo.chat_moves: "user_id",
         mongo.mcp_grants: "user_id", mongo.oauth_requests: "user_id", mongo.llm_usage: "user_id", mongo.ai_actions: "user_id",
     }
     for collection, field in plain.items():

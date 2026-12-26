@@ -439,6 +439,17 @@ class ProposalStatus(StrEnum):
     EXPIRED = "expired"
 
 
+class MoveState(StrEnum):
+    """Where one ticket the AI chat moves stands."""
+
+    PENDING = "pending"
+    MOVED = "moved"
+    FAILED = "failed"
+    #: unticked when the rest were approved
+    LEFT_OUT = "left_out"
+    UNDONE = "undone"
+
+
 class CheckMatch(StrEnum):
     """Why a decision check read a source against a decision, strongest first."""
 

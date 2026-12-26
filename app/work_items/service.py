@@ -42,6 +42,11 @@ def to_work_item(doc: dict, writable: set[str]) -> dict:
     }
 
 
+def position(item: dict) -> dict:
+    """Where an item is: its column, and its status when a tracker gives it one."""
+    return {"column_id": item.get("column_id", item["status_category"]), "status_id": item.get("status_id")}
+
+
 def _scope(board: dict) -> dict:
     """The items on a board."""
     return {"workspace_id": board["workspace_id"], "source": board["source"], "target_key": board["target_key"]}

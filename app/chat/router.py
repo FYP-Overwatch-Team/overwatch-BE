@@ -7,14 +7,16 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import workspace_member
-from app.chat import proposals, service
+from app.chat import moves, proposals, service
 from app.chat.schemas import (
+    ApplyMoves,
     AskRequest,
     AskResult,
     Conversation,
     ConversationSummary,
     Proposal,
     ProposalFields,
+    TicketMoves,
 )
 from app.core.exceptions import AppError
 from app.core.responses import api_router
@@ -87,3 +89,19 @@ async def apply_proposal(proposal_id: str, body: ProposalFields, member: dict = 
 @router.post("/proposals/{proposal_id}/cancel")
 async def cancel_proposal(proposal_id: str, member: dict = Depends(workspace_member())) -> Proposal:
     return await proposals.cancel(member, proposal_id)
+
+
+@router.post("/moves/{moves_id}/apply")
+async def apply_moves(moves_id: str, body: ApplyMoves, member: dict = Depends(workspace_member())) -> TicketMoves:
+    """Move the tickets the AI proposed, or retry those that failed; each reports its own outcome."""
+    return await moves.apply(member, moves_id, body.item_ids)
+
+
+@router.post("/moves/{moves_id}/undo")
+async def undo_moves(moves_id: str, member: dict = Depends(workspace_member())) -> TicketMoves:
+    return await moves.undo(member, moves_id)
+
+
+@router.post("/moves/{moves_id}/cancel")
+async def cancel_moves(moves_id: str, member: dict = Depends(workspace_member())) -> TicketMoves:
+    return await moves.cancel(member, moves_id)

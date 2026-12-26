@@ -3,8 +3,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.constants import ChatActionKind, ChatRecordKind, ProposalStatus
+from app.core.constants import ChatActionKind, ChatRecordKind, MoveState, ProposalStatus
 from app.query.context import MAX_OPEN_FOLDERS
+from app.query.workspace_tools import MAX_MOVES
 
 MAX_QUESTION_CHARS = 2_000
 
@@ -139,6 +140,38 @@ class Proposal(BaseModel):
     expires_at: datetime
 
 
+class TicketMove(BaseModel):
+    """One ticket an answer moves, and how that went."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    item_id: str
+    key: str
+    title: str
+    href: str
+    #: the column or status it was in
+    from_: str = Field(alias="from")
+    #: the one it goes to; once moved, the one the tracker put it in
+    to: str
+    state: MoveState
+    #: why it didn't move, or didn't move back
+    error: str | None = None
+
+
+class TicketMoves(BaseModel):
+    """The tickets an answer moves: at once when the asker ordered it, otherwise once they approve."""
+
+    id: str
+    items: list[TicketMove]
+    status: ProposalStatus
+    expires_at: datetime
+
+
+class ApplyMoves(BaseModel):
+    #: the tickets to move; any other still waiting is left out
+    item_ids: list[str] = Field(min_length=1, max_length=MAX_MOVES)
+
+
 class ChatMessage(BaseModel):
     id: str
     role: Literal["user", "assistant"]
@@ -157,6 +190,8 @@ class ChatMessage(BaseModel):
     actions: list[ChatAction] = []
     #: what the answer drafted for the asker to approve; empty almost always
     proposals: list[Proposal] = []
+    #: the tickets the answer moves; null almost always
+    moves: TicketMoves | None = None
     #: false when the answer was refused or the graph couldn't answer it
     grounded: bool = True
     created_at: datetime

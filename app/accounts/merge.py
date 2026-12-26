@@ -41,6 +41,7 @@ USER_FIELDS: list[tuple[Callable, str]] = [
     (mongo.doc_attachments, "created_by"),
     (mongo.chat_conversations, "user_id"),
     (mongo.chat_proposals, "user_id"),
+    (mongo.chat_moves, "user_id"),
     (mongo.chat_questions, "acted_by"),
     (mongo.decisions, "owner_id"),
     (mongo.decisions, "created_by"),
