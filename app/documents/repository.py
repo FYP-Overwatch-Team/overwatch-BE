@@ -84,10 +84,10 @@ async def child_ids(workspace_id: str, parent_id: str) -> list[str]:
     return [doc["_id"] async for doc in cursor]
 
 
-async def deepest(workspace_id: str, node_id: str) -> int:
-    """The most ancestors any live node under `node_id` has; 0 when there are none."""
+async def deepest(query: dict) -> int:
+    """The most ancestors any node `query` matches has; 0 when there are none."""
     pipeline = [
-        {"$match": _live(workspace_id, ancestor_ids=node_id)},
+        {"$match": query},
         {"$group": {"_id": None, "deepest": {"$max": {"$size": "$ancestor_ids"}}}},
     ]
     result = [doc async for doc in mongo.documents().aggregate(pipeline)]

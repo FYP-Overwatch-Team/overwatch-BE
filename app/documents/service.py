@@ -242,7 +242,7 @@ async def _move_children_out(workspace_id: str, node: dict, move_to: str | None)
         prefix = [*target["ancestor_ids"], move_to]
     old_prefix_len = len(node["ancestor_ids"]) + 1
     # every node keeps its depth below the moved child; the deepest must still fit
-    if await repository.deepest(workspace_id, node["_id"]) - old_prefix_len + len(prefix) >= MAX_DEPTH:
+    if await repository.deepest(_subtree(workspace_id, node["_id"])) - old_prefix_len + len(prefix) >= MAX_DEPTH:
         raise ConflictError(f"Documents nest at most {MAX_DEPTH} deep", error_code="max_depth")
     children = await repository.child_ids(workspace_id, node["_id"])
     last = await repository.adjacent_rank(workspace_id, move_to, None, after=False, exclude_id=None)
@@ -293,7 +293,7 @@ async def archived(workspace_id: str, offset: int, limit: int) -> tuple[list[dic
 
 
 async def restore(member: dict, node_id: str) -> dict:
-    """Bring an archive back where it was; to the top level when its folder is gone (or archived)."""
+    """Bring an archive back where it was; to the top level when its folder is gone (or archived), or now too deep to hold it."""
     workspace_id = member["workspace_id"]
     root = await repository.get_archived_root(workspace_id, node_id)
     if not root:
@@ -307,6 +307,8 @@ async def restore(member: dict, node_id: str) -> dict:
     ancestors = [*parent["ancestor_ids"], parent_id] if parent else []
     if ancestors != root["ancestor_ids"]:
         group = {"workspace_id": workspace_id, "archive_root_id": node_id}
+        if await repository.deepest(group) - len(root["ancestor_ids"]) + len(ancestors) >= MAX_DEPTH:
+            parent, ancestors = None, []
         await repository.rebase(group, len(root["ancestor_ids"]), ancestors, MAX_DEPTH)
     if parent_id and not parent:
         last = await repository.adjacent_rank(workspace_id, None, None, after=False, exclude_id=None)
