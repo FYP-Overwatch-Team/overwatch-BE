@@ -80,7 +80,10 @@ async def get(workspace_id: str, node_id: str) -> dict:
     return await _with_breadcrumbs(await _found(workspace_id, node_id))
 
 
-async def _rank_between(workspace_id: str, parent_id: str | None, before_id: str | None, after_id: str | None, node_id: str | None) -> float:
+async def _rank_between(
+    workspace_id: str, parent_id: str | None, before_id: str | None, after_id: str | None, node_id: str | None,
+    *, renumbered: bool = False,
+) -> float:
     """A rank between the siblings it was placed between; after the last one when none is given.
 
     With one neighbour, the other is whatever actually follows (or precedes) it, so a partly
@@ -96,9 +99,10 @@ async def _rank_between(workspace_id: str, parent_id: str | None, before_id: str
     elif before is None:
         before = await repository.adjacent_rank(workspace_id, parent_id, after, after=False, exclude_id=node_id)
     if before is not None and after is not None:
-        if after - before < MIN_RANK_GAP:
+        # `abs`: someone may have swapped the two since. Once at most: siblings moved to another folder stay as close as they were
+        if abs(after - before) < MIN_RANK_GAP and not renumbered:
             await repository.renumber(workspace_id, parent_id)
-            return await _rank_between(workspace_id, parent_id, before_id, after_id, node_id)
+            return await _rank_between(workspace_id, parent_id, before_id, after_id, node_id, renumbered=True)
         return (before + after) / 2
     return before + 1 if before is not None else after - 1
 
