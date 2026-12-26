@@ -147,7 +147,11 @@ async def _release(repo_full_name: str, status: str, error: str | None = None, *
     })
     drained = {"sync_requested_at": None} if only_if_drained else {}
     released = await mongo.index_locks().update_one({"_id": repo_full_name, **drained}, {"$set": {"started_at": None}})
-    return released.matched_count == 1
+    if released.matched_count == 1:
+        return True
+    # still running, for the work queued meanwhile
+    await repository.update_all(repo_full_name, {"parse_status": JobStatus.IN_PROGRESS, "parse_started_at": utcnow()})
+    return False
 
 
 async def _record_pending(repo_full_name: str, full: bool) -> None:

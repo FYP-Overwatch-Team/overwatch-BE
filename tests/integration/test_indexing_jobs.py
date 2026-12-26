@@ -150,7 +150,11 @@ async def test_every_workspace_with_the_repo_sees_the_index_result(record_index_
 async def test_a_push_arriving_as_the_index_finishes_is_still_run(record_index_calls, monkeypatch):
     """Recorded after the holder last looked for work, but before it gives up the lock."""
     await _insert_repo()
-    take_pending, late = jobs._take_pending, iter([True])
+    take_pending, late, index, statuses = jobs._take_pending, iter([True]), jobs._index, []
+
+    async def noting_status(repo_full_name, *, full):
+        statuses.append((await _repo_doc())["parse_status"])
+        await index(repo_full_name, full=full)
 
     async def take_then_push(repo_full_name):
         taken = await take_pending(repo_full_name)
@@ -159,10 +163,12 @@ async def test_a_push_arriving_as_the_index_finishes_is_still_run(record_index_c
         return taken
 
     monkeypatch.setattr(jobs, "_take_pending", take_then_push)
+    monkeypatch.setattr(jobs, "_index", noting_status)
     await jobs.run_index(REPO, full=True)
 
     lock = await _lock()
     assert record_index_calls == [True, False]
+    assert statuses == ["in_progress", "in_progress"]  # still running until the push has been indexed
     assert (lock["started_at"], lock["sync_requested_at"]) == (None, None)
     assert (await _repo_doc())["parse_status"] == "done"
 
