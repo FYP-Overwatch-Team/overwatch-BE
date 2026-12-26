@@ -184,7 +184,7 @@ async def resync_all_targets() -> None:
         async with limit:
             await run_connector_sync(target["workspace_id"], target["provider"], target["key"])
 
-    await asyncio.gather(*[one(target) async for target in connectors.all_targets()], return_exceptions=True)
+    await asyncio.gather(*[one(target) for target in await connectors.all_targets()], return_exceptions=True)
 
 
 async def resync_tracker_targets() -> None:
@@ -196,7 +196,7 @@ async def resync_tracker_targets() -> None:
             async with limit:
                 await sync.run_work_item_sync(target["workspace_id"], target["provider"], target["key"])
 
-    await asyncio.gather(*[one(target) async for target in connectors.all_targets()], return_exceptions=True)
+    await asyncio.gather(*[one(target) for target in await connectors.all_targets()], return_exceptions=True)
 
 
 async def resync_doc_targets() -> None:
@@ -208,7 +208,7 @@ async def resync_doc_targets() -> None:
             async with limit:
                 await doc_sync.run_document_sync(target["workspace_id"], target["provider"], target["key"])
 
-    await asyncio.gather(*[one(target) async for target in connectors.all_targets()], return_exceptions=True)
+    await asyncio.gather(*[one(target) for target in await connectors.all_targets()], return_exceptions=True)
 
 
 async def push_documents() -> None:
