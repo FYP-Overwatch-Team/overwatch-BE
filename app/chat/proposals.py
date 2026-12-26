@@ -1,7 +1,8 @@
-"""Tickets, pages and decisions the AI chat drafted (`chat_proposals`), created only when the asker approves.
+"""Tickets, pages and decisions the AI chat drafted (`chat_proposals`), created when the asker approves or ordered it.
 
 The model can only draft (`query.workspace_tools`): a draft is saved here with the answer and
-nothing else happens until the member who asked approves it, with their own edits. It's then made
+nothing else happens until the member who asked approves it, with their own edits. A ticket they
+clearly ordered (`chat.orders`) is approved for them as drafted. It's then made
 by the same create service the app uses, as that member, so their role and the board's
 editability are checked as usual. Approving takes the proposal in one conditional update, so two
 clicks or two tabs create it once, and an approval that fails hands it back to try again.
@@ -52,12 +53,17 @@ async def save(member: dict, conversation_id: str, message_id: str, drafts: list
         docs.append({
             "_id": uuid.uuid4().hex, "workspace_id": member["workspace_id"], "user_id": member["user_id"],
             "conversation_id": conversation_id, "message_id": message_id, "kind": draft["kind"],
-            "fields": {**draft["fields"], "board_id": boards_open[0]["id"] if ticket and boards_open else None},
+            "fields": {**draft["fields"], "board_id": _board(draft, boards_open) if ticket else None},
             "boards": boards_open if ticket else [], "status": ProposalStatus.PENDING, "result": None,
             "created_at": now, "expires_at": now + EXPIRY, "purge_at": now + RETENTION,
         })
     await mongo.chat_proposals().insert_many(docs)
     return [to_proposal(doc) for doc in docs]
+
+
+def _board(draft: dict, boards_open: list[dict]) -> str | None:
+    """The board the draft names, else the first that can take it."""
+    return draft.get("board_id") or (boards_open[0]["id"] if boards_open else None)
 
 
 async def by_message(member: dict, conversation_id: str) -> dict[str, list[dict]]:

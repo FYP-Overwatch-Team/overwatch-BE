@@ -4,14 +4,17 @@ A question is only stored together with its answer, so a failed call leaves
 nothing behind and the client can simply resend.
 """
 
+import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import asdict
 
-from app.chat import limits, proposals, repository
-from app.chat.schemas import AskRequest
+import structlog
+
+from app.chat import limits, moves, orders, proposals, repository
+from app.chat.schemas import AskRequest, ProposalFields
 from app.core import links
-from app.core.constants import ChatActionKind, UsageFeature
+from app.core.constants import ChatActionKind, ChatRecordKind, UsageFeature
 from app.core.exceptions import AppError, ConflictError, NotFoundError
 from app.core.time import utcnow
 from app.github.repository import get_readable
@@ -28,6 +31,8 @@ from app.query.grounding import (
 )
 from app.query.workspace_tools import Workspace
 from app.usage import service as usage
+
+logger = structlog.get_logger("app.chat")
 
 #: Earlier messages sent with a question, oldest first.
 HISTORY_MESSAGES = 6
@@ -138,7 +143,56 @@ async def ask_stream(member: dict, body: AskRequest) -> AsyncIterator[tuple[str,
             raise ConflictError("this conversation is full; start a new one", error_code="conversation_full")
     # kept beside the conversation, so approving one is a single update of its own
     answer["proposals"] = await proposals.save(member, saved["_id"], answer["id"], workspace.drafts)
+    answer["moves"] = await moves.save(member, saved["_id"], answer["id"], workspace.moves)
+    # an answer that asks what was meant changes nothing yet
+    if not result.ask and (changes := _changes(answer, workspace.drafts)):
+        ordered = await orders.ordered(member, earlier, body.question, [text for _, text in changes])
+        if ordered:
+            yield "status", {"text": "Updating the tickets"}
+            # finished even if the member leaves now, so no ticket is left halfway
+            await _to_the_end(_carry_out(member, answer, [change for i, (change, _) in enumerate(changes) if i in ordered]))
     yield "done", {"conversation": to_summary(saved), "question": question, "answer": answer}
+
+
+#: what's being finished after its request ended; the loop itself keeps only weak references
+_finishing: set[asyncio.Task] = set()
+
+
+async def _to_the_end(work: Coroutine) -> None:
+    task = asyncio.create_task(work)
+    _finishing.add(task)
+    task.add_done_callback(_finishing.discard)
+    await asyncio.shield(task)
+
+
+def _changes(answer: dict, drafts: list[dict]) -> list[tuple[dict, str]]:
+    """The ticket changes an answer could make without approval, each with the line the order check reads.
+
+    A ticket needs its board settled first: named by the member, or the only one there is.
+    """
+    changes = []
+    for proposal, draft in zip(answer["proposals"], drafts, strict=True):
+        if proposal["kind"] == ChatRecordKind.WORK_ITEM and (draft.get("board_id") or len(proposal["boards"]) == 1):
+            board = next((b["name"] for b in proposal["boards"] if b["id"] == draft.get("board_id")), None)
+            where = f" on the board {board}" if board else ""
+            changes.append((proposal, f"Create a ticket{where} titled: {proposal['fields']['title']}"))
+    if answer["moves"]:
+        listed = "; ".join(f"{item['key']} from {item['from']} to {item['to']}" for item in answer["moves"]["items"])
+        changes.append((answer["moves"], f"Move {len(answer['moves']['items'])} ticket(s): {listed}"))
+    return changes
+
+
+async def _carry_out(member: dict, answer: dict, changes: list[dict]) -> None:
+    """Make the ordered changes; one that can't be made stays on its card, to approve or retry there."""
+    for change in changes:
+        try:
+            if change is answer["moves"]:
+                answer["moves"] = await moves.apply(member, change["id"], [item["item_id"] for item in change["items"]])
+            else:
+                made = await proposals.apply(member, change["id"], ProposalFields(**change["fields"]))
+                answer["proposals"] = [made if p["id"] == made["id"] else p for p in answer["proposals"]]
+        except Exception:
+            logger.exception("chat_ordered_change_failed", change_id=change["id"])
 
 
 async def list_conversations(member: dict, repo_full_name: str | None) -> list[dict]:
@@ -150,8 +204,10 @@ async def get_conversation(member: dict, conversation_id: str) -> dict:
     if doc is None:
         raise NotFoundError("conversation not found", error_code="conversation_not_found")
     drafted = await proposals.by_message(member, conversation_id)
+    moved = await moves.by_message(member, conversation_id)
     for message in doc["messages"]:
         message["proposals"] = drafted.get(message["id"], [])
+        message["moves"] = moved.get(message["id"])
     return to_summary(doc)
 
 
@@ -163,7 +219,7 @@ async def delete_conversation(member: dict, conversation_id: str) -> None:
 def _message(role: str, text: str, nodes: list[dict], grounded: bool, created_at) -> dict:
     return {
         "id": uuid.uuid4().hex, "role": role, "text": text, "nodes": nodes, "steps": [], "follow_ups": [], "ask": None,
-        "records": [], "actions": [], "proposals": [], "grounded": grounded, "created_at": created_at,
+        "records": [], "actions": [], "proposals": [], "moves": None, "grounded": grounded, "created_at": created_at,
     }
 
 

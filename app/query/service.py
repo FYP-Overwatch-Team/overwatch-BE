@@ -40,6 +40,7 @@ from app.query.workspace_tools import (
     FIND_DECISIONS,
     FIND_DOCS,
     FIND_TICKETS,
+    MOVE_TICKETS,
     OPEN_RECORD,
     PROPOSE_DECISION,
     PROPOSE_DOC,
@@ -121,6 +122,7 @@ ASK_SYSTEM_INSTRUCTION = Template((PROMPTS_DIR / "answer.md").read_text(encoding
     propose_ticket_tool=PROPOSE_TICKET,
     propose_doc_tool=PROPOSE_DOC,
     propose_decision_tool=PROPOSE_DECISION,
+    move_tickets_tool=MOVE_TICKETS,
     writing_style=WRITING_STYLE,
 )
 

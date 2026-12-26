@@ -18,7 +18,7 @@ from app.query.service import ANSWER_NOW, ANSWER_WITHOUT_ASKING, LOOKUPS_RAN_OUT
 from app.integrations.embeddings import use_embedder
 from app.query.tools import READ_CODE, RELATED, SEARCH_GRAPH, SEARCH_MEANING
 from app.query.workspace_tools import (
-    DRAFTED,
+    DRAFTED_TICKET,
     FIND_DECISIONS,
     FIND_DOCS,
     FIND_TICKETS,
@@ -907,6 +907,11 @@ async def test_workspace_info_says_who_is_asking_and_what_is_connected(client, o
 
 
 
+def looked_up(fake_llm) -> tuple[str, ...]:
+    """What the answer's first round of lookups returned; the order check may be a later call."""
+    return next(call for call in reversed(fake_llm.calls) if call["rounds"])["rounds"][0].results
+
+
 async def drafted(client, headers, fake_llm, *calls: ToolCall) -> dict:
     """An answer whose lookups drafted `calls`."""
     fake_llm.json_response = {"answer": "I drafted it below for you to check."}
@@ -921,7 +926,7 @@ async def approve(client, headers, proposal: dict, **edits):
 async def test_a_drafted_ticket_is_created_only_once_approved_with_the_askers_edits(client, owner, fake_llm):
     data = await drafted(client, owner, fake_llm, lookup(PROPOSE_TICKET, title="Fix login", description="It **fails**."))
     (proposal,) = data["answer"]["proposals"]
-    assert fake_llm.calls[-1]["rounds"][0].results == (DRAFTED,)
+    assert looked_up(fake_llm) == (DRAFTED_TICKET,)
     assert (proposal["kind"], proposal["status"]) == ("work_item", "pending")
     native = await board_id(client, owner)
     assert proposal["boards"][0]["id"] == proposal["fields"]["board_id"] == native
@@ -1007,7 +1012,7 @@ async def test_an_answer_drafts_at_most_a_few_and_a_decision_needs_a_statement(c
     tickets = [lookup(PROPOSE_TICKET, title=f"Ticket {n}") for n in range(MAX_DRAFTS + 1)]
     data = await drafted(client, owner, fake_llm, lookup(PROPOSE_DECISION, title="No statement"), *tickets)
 
-    results = fake_llm.calls[-1]["rounds"][0].results
+    results = looked_up(fake_llm)
     assert results[0] == "error: give it a title and a statement"
     assert results[-1] == f"error: at most {MAX_DRAFTS} drafts per answer"
     assert len(data["answer"]["proposals"]) == MAX_DRAFTS
