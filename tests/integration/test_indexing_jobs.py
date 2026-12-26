@@ -302,6 +302,27 @@ def record_pipeline_full_flag(monkeypatch, tmp_path):
     return calls
 
 
+async def test_a_full_index_that_failed_part_way_is_rebuilt_by_the_next_one(monkeypatch, tmp_path, graph_store):
+    fixtures = Path(__file__).parent.parent / "regression" / "fixtures" / "sample_repo_py"
+    shutil.copytree(fixtures, tmp_path / "repo")
+    _stub_checkout(monkeypatch, tmp_path / "repo")
+    await _insert_repo()
+    await jobs.run_index(REPO, full=True)
+    whole = await graph_store.node_ids(REPO)
+
+    async def fail(delta):
+        raise ConnectionError("graph database went away")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(graph_store, "apply", fail)
+        await jobs.run_index(REPO, full=True)
+    assert (await _repo_doc())["parse_status"] == "failed"
+    await jobs.run_index(REPO)  # the next push
+
+    assert (await _repo_doc())["parse_status"] == "done"
+    assert await graph_store.node_ids(REPO) == whole
+
+
 async def test_a_graph_from_an_older_builder_is_rebuilt_not_patched(record_pipeline_full_flag):
     """A builder change leaves nodes the new snapshot has no opinion about, so an
     incremental diff would keep the old shape forever. Only a rebuild is correct."""
