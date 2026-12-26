@@ -107,7 +107,7 @@ async def github_callback(
     """Always lands the browser back on the frontend: /auth/complete or /sign-in?error=..., or the link's page."""
     saved = _read_state(request)
     expected_state = saved.get("state", "")
-    if not expected_state or not secrets.compare_digest(state, expected_state):
+    if not expected_state or not security.same_secret(state, expected_state):
         return _to_frontend("/sign-in?error=oauth_state_mismatch")
     link_user = saved.get("link_user")
     back = LINK_RETURN.get(saved.get("return_to", ""), LINK_RETURN["settings"])

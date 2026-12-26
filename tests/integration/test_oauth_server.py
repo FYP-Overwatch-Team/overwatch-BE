@@ -110,6 +110,18 @@ async def test_a_code_works_once_and_only_with_the_verifier_it_was_asked_with(cl
     assert await mongo.mcp_grants().count_documents({}) == 1
 
 
+async def test_a_challenge_outside_ascii_matches_no_verifier(client):
+    alice = await user(client, "alice")
+    acme = await team(client, alice)
+    client_id = await registered(client)
+    code = await approved(client, alice, acme, client_id)
+    await mongo.oauth_requests().update_one({}, {"$set": {"code_challenge": "é"}})
+
+    refused = await traded(client, client_id, code)
+
+    assert (refused.status_code, refused.json()["error"]) == (400, "invalid_grant")
+
+
 async def test_a_code_is_refused_to_another_client_or_redirect_address(client):
     alice = await user(client, "alice")
     acme = await team(client, alice)

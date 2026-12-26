@@ -213,10 +213,10 @@ async def test_disconnecting_one_product_keeps_the_shared_token_for_the_other(cl
     assert (await oauth_tokens.get(ws, "atlassian"))["status"] == "disconnected"
 
 
-async def test_a_state_naming_another_apps_product_is_rejected(client):
+@pytest.mark.parametrize("forge", [lambda state: state.replace(".jira.", ".github."), lambda state: f"{state}é"])
+async def test_a_state_that_isnt_the_one_issued_is_rejected(client, forge):
     headers = auth_headers(await login(client))
     start = await client.post("/connections/jira/authorize", headers=headers)
     state = parse_qs(urlparse(start.json()["data"]["authorization_url"]).query)["state"][0]
-    forged = state.replace(".jira.", ".github.")
-    callback = await client.get(f"/jira/callback?code=fake&state={forged}")
+    callback = await client.get("/jira/callback", params={"code": "fake", "state": forge(state)})
     assert "jira=error" in callback.headers["location"]

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import secrets
 from datetime import UTC, datetime, timedelta
 
@@ -48,6 +49,11 @@ def pkce_pair() -> tuple[str, str]:
     verifier = secrets.token_urlsafe(64)
     digest = hashlib.sha256(verifier.encode()).digest()
     return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def same_secret(given: str, expected: str) -> bool:
+    """Compare in constant time. As bytes: characters outside ASCII are a mismatch, where `compare_digest` on text raises."""
+    return hmac.compare_digest(given.encode(), expected.encode())
 
 
 def hash_token(raw: str) -> str:
