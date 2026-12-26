@@ -3,6 +3,8 @@ files they come from are untrusted repository input."""
 
 from pathlib import Path
 
+import pytest
+
 from app.knowledge_graph import project_config
 
 
@@ -126,6 +128,19 @@ def test_python_roots_read_pyproject_package_directories(tmp_path):
     """)
 
     assert project_config.load(tmp_path).python_roots == ("", "lib")
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    # setuptools' plain list of package names
+    ("pyproject.toml", '[tool.setuptools]\npackages = ["app"]\n'),
+    ("pyproject.toml", 'tool = "none"\n'),
+    ("pyproject.toml", "[tool.poetry]\npackages = 3\n"),
+    ("pyproject.toml", "a = " + "[" * 5_000 + "]" * 5_000),
+    ("tsconfig.json", "[" * 100_000 + "]" * 100_000),
+], ids=["list-of-packages", "tool-not-a-table", "packages-not-a-list", "deep-toml", "deep-json"])
+def test_an_unexpected_shape_falls_back_to_the_defaults(tmp_path, name, content):
+    write(tmp_path, name, content)
+    assert project_config.load(tmp_path) == project_config.ProjectConfig()
 
 
 def test_oversized_config_is_ignored(tmp_path, monkeypatch):
