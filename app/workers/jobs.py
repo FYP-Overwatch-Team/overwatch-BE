@@ -24,7 +24,7 @@ from app.core.time import utcnow
 from app.db import mongo
 from app.documents import service as documents
 from app.embeddings import code as code_embeddings
-from app.github import checkout, repository
+from app.github import checkout, repository, service as github
 from app.integrations import git_cli
 from app.integrations.github_app import InstallationGone, get_github_app
 from app.knowledge_graph.build import GRAPH_BUILD_VERSION
@@ -74,7 +74,16 @@ async def _index(repo_full_name: str, *, full: bool) -> None:
     repo = await repository.find_any(repo_full_name)
     if repo is None:
         return  # disconnected everywhere while queued
+    try:
+        await _index_connected(repo, full=full)
+    finally:
+        # disconnected everywhere while it ran: the purge has been, so what this run wrote goes too
+        if await repository.find_any(repo_full_name) is None:
+            await github.purge(repo_full_name)
 
+
+async def _index_connected(repo: dict, *, full: bool) -> None:
+    repo_full_name = repo["repo_full_name"]
     # a graph written by an older builder has a different shape that an incremental diff would keep
     if repo.get("graph_build_version") != GRAPH_BUILD_VERSION and not full:
         logger.info("graph_rebuild_forced", repo=repo_full_name, stored=repo.get("graph_build_version"))

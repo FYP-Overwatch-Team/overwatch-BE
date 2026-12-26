@@ -123,11 +123,12 @@ async def disconnect(workspace_id: str, repo_full_name: str) -> None:
     shared = await repository.connected_elsewhere(repo_full_name, workspace_id)
     await repository.delete(workspace_id, repo_full_name)
     if not shared:
-        await _purge(repo_full_name)
+        await purge(repo_full_name)
     logger.info("repo_disconnected", repo=repo_full_name, purged=not shared)
 
 
-async def _purge(repo_full_name: str) -> None:
+async def purge(repo_full_name: str) -> None:
+    """Remove everything read from a repo no workspace has connected any more."""
     from app.services.facts_repository import get_facts_store
     from app.db.knowledge_graph_store import get_knowledge_graph_store
     from app.embeddings import code as code_embeddings

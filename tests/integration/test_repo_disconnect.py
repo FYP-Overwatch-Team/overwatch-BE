@@ -8,13 +8,16 @@ from app.core.config import get_settings
 from app.db import mongo
 from app.knowledge_graph.build.model import EdgeType, GraphDelta, GraphEdge, GraphNode, NodeLabel
 from app.knowledge_graph.facts import FileFacts
+from app.knowledge_graph.pipeline import IndexingPipeline, IndexResult
 from app.github import checkout as checkouts
 from app.services.facts_repository import InMemoryFactsStore, use_facts_store
 from app.db.knowledge_graph_store import (
     InMemoryKnowledgeGraphStore,
     use_knowledge_graph_store,
 )
+from app.workers import jobs
 from tests.integration.test_auth_flow import auth_headers, login
+from tests.integration.test_indexing_jobs import _stub_checkout
 
 REPO = "octocat/hello-world"
 
@@ -75,6 +78,28 @@ async def test_disconnect_removes_every_trace(client, stores, checkout_root):
     assert await facts.load_all(REPO) == {}
     assert await graph.node_ids(REPO) == set()
     assert not checkout.exists()  # the source code is gone from disk
+
+
+async def test_disconnecting_mid_index_leaves_nothing_the_index_wrote(client, stores, checkout_root, monkeypatch):
+    facts, graph = stores
+    headers = auth_headers(await login(client))
+    user = await mongo.users().find_one({})
+    await seed_everything(user["_id"], facts, graph, checkout_root)
+
+    async def disconnected_then_written(self, repo_full_name, workdir, version, *, full):
+        """The disconnect's purge runs first; the index then writes what it had read."""
+        assert (await client.delete(f"/github/repos/{REPO}", headers=headers)).status_code == 200
+        await seed_everything("nobody", facts, graph, checkout_root)
+        await mongo.repos().delete_many({"workspace_id": "nobody"})
+        return IndexResult(repo_full_name, version, files_indexed=1)
+
+    _stub_checkout(monkeypatch, checkouts.repo_workdir(REPO))
+    monkeypatch.setattr(IndexingPipeline, "index", disconnected_then_written)
+    await jobs.run_index(REPO, full=True)
+
+    assert await facts.load_all(REPO) == {}
+    assert await graph.node_ids(REPO) == set()
+    assert not checkouts.repo_workdir(REPO).exists()
 
 
 async def test_disconnecting_an_unconnected_repository_is_a_404(client, stores, checkout_root):
