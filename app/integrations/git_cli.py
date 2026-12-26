@@ -155,6 +155,10 @@ async def run(
         await process.wait()
         logger.warning("git_command_timeout", command=args[0], timeout_seconds=timeout)
         raise GitCommandError(args[0], -1, f"timed out after {timeout}s") from None
+    except asyncio.CancelledError:
+        # the index was cancelled: git would otherwise carry on downloading with nobody waiting
+        _kill_process_group(process)
+        raise
 
     if process.returncode != 0:
         detail = scrub(stderr.decode("utf-8", errors="replace").strip(), token)
@@ -192,6 +196,55 @@ async def fetch_and_reset(dest: Path, repo_full_name: str, token: str, *, branch
 async def current_commit(dest: Path) -> str:
     """The checked-out commit SHA, used to version the graph."""
     return (await run(["rev-parse", "HEAD"], cwd=dest)).strip()
+
+
+# History copies hold commits and trees but no file contents ("blobless"), so a long history stays small.
+# `git log --raw` reads trees only; were anything to ask for a missing file, the local command has no network
+# protocol allowed (see `build_environment`), so it fails instead of downloading.
+
+
+async def clone_history(repo_full_name: str, token: str, dest: Path, *, max_commits: int) -> None:
+    """A bare, contents-free copy of the default branch's last `max_commits` commits; `dest` must not exist."""
+    url = remote_url(repo_full_name)
+    await run(
+        ["clone", "--bare", "--filter=blob:none", "--depth", str(max_commits), "--single-branch", "--no-tags",
+         "--", url, str(dest)],
+        url=url,
+        token=token,
+    )
+
+
+async def fetch_history(dest: Path, repo_full_name: str, token: str) -> None:
+    """Bring a history copy up to the remote default branch's tip."""
+    url = remote_url(repo_full_name)
+    await run(["fetch", "--filter=blob:none", "--no-tags", url, "HEAD"], url=url, token=token, cwd=dest)
+    # the branch follows the tip, so what was fetched stays reachable
+    await run(["update-ref", "HEAD", "FETCH_HEAD"], cwd=dest)
+
+
+async def is_ancestor(dest: Path, ancestor: str, descendant: str) -> bool:
+    """Whether `ancestor` is in `descendant`'s history; False too when it isn't in the copy at all (a force push)."""
+    try:
+        await run(["merge-base", "--is-ancestor", ancestor, descendant], cwd=dest)
+    except GitCommandError:
+        return False
+    return True
+
+
+async def tracked_files(dest: Path, revision: str = "HEAD") -> list[str]:
+    """Every file path in `revision`'s tree; read from trees alone, so it works on a history copy."""
+    raw = await run(["ls-tree", "-r", "-z", "--name-only", revision], cwd=dest)
+    return [path for path in raw.split("\0") if path]
+
+
+async def history_log(dest: Path, revisions: str, *, max_commits: int) -> str:
+    """Raw `git log` of which files each non-merge commit changed, newest first; parsed by `blast_radius.history`."""
+    # --no-mailmap: git would otherwise open the repo's `.mailmap`, whose contents a history copy doesn't have
+    return await run(
+        ["log", "--no-mailmap", "--no-merges", "--raw", "--no-renames", "--no-abbrev", "-z", f"--max-count={max_commits}",
+         "--format=%x01%H %ct %P", revisions, "--"],
+        cwd=dest,
+    )
 
 
 async def read_blob(dest: Path, commit: str, path: str, *, max_bytes: int) -> str | None:

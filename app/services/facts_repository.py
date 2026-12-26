@@ -67,6 +67,13 @@ class MongoFactsStore:
         )
         return {doc["path"]: doc["content_hash"] async for doc in cursor}
 
+    async def parsed(self, repo_full_name: str, paths: list[str]) -> set[str]:
+        """Which of `paths` the indexer parsed: the files the code graph, and so the diagram, has."""
+        cursor = mongo.file_facts().find(
+            {"repo_full_name": repo_full_name, "path": {"$in": paths}, "parser_version": PARSER_VERSION}, {"path": 1},
+        )
+        return {doc["path"] async for doc in cursor}
+
     async def load_all(self, repo_full_name: str) -> dict[str, FileFacts]:
         cursor = mongo.file_facts().find({"repo_full_name": repo_full_name}, {"facts": 1})
         return {
@@ -129,6 +136,9 @@ class InMemoryFactsStore:
             for path, facts in self._by_repo.get(repo_full_name, {}).items()
             if facts.parser_version == PARSER_VERSION
         }
+
+    async def parsed(self, repo_full_name: str, paths: list[str]) -> set[str]:
+        return set(paths) & set(await self.fingerprints(repo_full_name))
 
     async def load_all(self, repo_full_name: str) -> dict[str, FileFacts]:
         return dict(self._by_repo.get(repo_full_name, {}))

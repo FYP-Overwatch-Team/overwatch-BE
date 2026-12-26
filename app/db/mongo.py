@@ -248,6 +248,26 @@ def file_facts():
     return get_db()["file_facts"]
 
 
+def co_changes():
+    """Pairs of a repo's files that changed in the same commit: how often, and when last."""
+    return get_db()["co_changes"]
+
+
+def file_changes():
+    """How often each of a repo's files changed, and when last; the base the co-change counts are read against."""
+    return get_db()["file_changes"]
+
+
+def co_change_state():
+    """Per repo, the commit its co-change counts reach and whether a count is underway."""
+    return get_db()["co_change_state"]
+
+
+def ranking_models():
+    """Per repo, the blast-radius ranking model trained on its history (LightGBM, as text) and how it tested."""
+    return get_db()["ranking_models"]
+
+
 def mcp_grants():
     """An AI tool a member connected over MCP: who, which one workspace, what it may do, and when it was last used."""
     return get_db()["mcp_grants"]
@@ -392,6 +412,12 @@ async def ensure_indexes() -> None:
     # Extraction cache: read on every sync to decide what changed, and always
     # scoped to one repository.
     await file_facts().create_index([("repo_full_name", 1), ("path", 1)], unique=True)
+    # one count per file pair (paths sorted, so a/b and b/a are the same pair); a file's partners from either side,
+    # strongest first
+    await co_changes().create_index([("repo", 1), ("a", 1), ("b", 1)], unique=True)
+    await co_changes().create_index([("repo", 1), ("a", 1), ("count", -1)])
+    await co_changes().create_index([("repo", 1), ("b", 1), ("count", -1)])
+    await file_changes().create_index([("repo", 1), ("path", 1)], unique=True)
 
     # Webhook dedup: looked up on every delivery, expired 30 days after receipt.
     await chat_conversations().create_index([("workspace_id", 1), ("user_id", 1), ("repo_full_name", 1), ("updated_at", -1)])

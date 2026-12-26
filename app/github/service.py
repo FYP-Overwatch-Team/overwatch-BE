@@ -123,18 +123,30 @@ async def disconnect(workspace_id: str, repo_full_name: str) -> None:
     shared = await repository.connected_elsewhere(repo_full_name, workspace_id)
     await repository.delete(workspace_id, repo_full_name)
     if not shared:
+        # a running index stops within a heartbeat, and purges what it wrote meanwhile once it has
+        await repository.request_index_cancel(repo_full_name)
         await purge(repo_full_name)
     logger.info("repo_disconnected", repo=repo_full_name, purged=not shared)
 
 
+async def cancel_index(workspace_id: str, repo_full_name: str) -> dict:
+    """Stop the repo's running index; it does within a heartbeat, keeping the graph it had. 409 if none is running."""
+    repo = await repository.get_connected(workspace_id, repo_full_name)
+    if not await repository.request_index_cancel(repo_full_name):
+        raise ConflictError("no index of this repository is running", error_code="index_not_running")
+    return repo
+
+
 async def purge(repo_full_name: str) -> None:
-    """Remove everything read from a repo no workspace has connected any more."""
+    """Delete the repo's checkout, facts, graph and vectors: no workspace has it connected any more."""
     from app.services.facts_repository import get_facts_store
     from app.db.knowledge_graph_store import get_knowledge_graph_store
     from app.embeddings import code as code_embeddings
+    from app.blast_radius import service as blast_radius
 
     await get_knowledge_graph_store().delete_repository(repo_full_name)
     await get_facts_store().delete_repo(repo_full_name)
     await code_embeddings.delete_repo(repo_full_name)
     await checkout.remove(repo_full_name)
+    await blast_radius.delete_repo(repo_full_name)
 

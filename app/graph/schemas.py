@@ -146,6 +146,8 @@ class ViewOptions(BaseModel):
     max_nodes: int
     #: how many containers one view request may open
     max_expanded: int
+    #: whether GET /graph/blast-radius answers, so the UI asks it only then
+    blast_radius_enabled: bool = False
 
 
 class NodeChild(BaseModel):
@@ -221,3 +223,33 @@ class SourceFile(BaseModel):
     truncated: bool
     #: whether `commit_sha` is the commit the graph is built from now
     is_current: bool
+
+
+class BlastRadiusFile(BaseModel):
+    """A file likely to need changing too, the facts behind that, and the reasons in words."""
+
+    path: str
+    #: share of the changed file's commits that changed this one too (0 to 1)
+    together_share: float
+    co_changes: int
+    co_changed_last: datetime | None
+    #: 1: tied to the changed file in code, 2: through one other file, None: not tied
+    code_steps: int | None
+    code_ties: int
+    #: how alike their code reads (cosine), when both have vectors
+    similarity: float | None
+    reasons: list[str]
+    #: whether the architecture diagram has it: code the indexer parsed (not a config file or lockfile)
+    on_diagram: bool
+
+
+class BlastRadius(BaseModel):
+    """`GET /graph/blast-radius`: the files most likely to change when one does."""
+
+    repo_full_name: str
+    path: str
+    ranked_by: str
+    #: commits the counts were drawn from, and how many of them changed this file
+    history_commits: int
+    file_commits: int
+    files: list[BlastRadiusFile]

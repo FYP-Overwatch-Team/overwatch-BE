@@ -3,6 +3,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.core.constants import AccessStatus, Role
+from app.github.schemas import IndexProgress
 
 
 class OnboardingRepo(BaseModel):
@@ -11,6 +12,8 @@ class OnboardingRepo(BaseModel):
     parse_status: str
     parse_error: str | None = None
     access_status: AccessStatus = AccessStatus.ACTIVE
+    progress: IndexProgress | None = None
+    index_cancelled: bool = False
 
 
 class GithubStatus(BaseModel):

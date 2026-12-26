@@ -58,9 +58,13 @@ async def update(repo_full_name: str, token: str, *, branch: str | None = None) 
 
 
 async def remove(repo_full_name: str) -> None:
-    dest = repo_workdir(repo_full_name)
-    if dest.exists():
-        await asyncio.to_thread(_rmtree, dest)
+    await remove_dir(repo_workdir(repo_full_name))
+
+
+async def remove_dir(path: Path) -> None:
+    """Delete a directory under the repos root, read-only git objects included; nothing if it's missing."""
+    if path.exists():
+        await asyncio.to_thread(_rmtree, path)
 
 
 async def sanitize_existing_checkouts() -> int:
@@ -91,7 +95,9 @@ async def sanitize_existing_checkouts() -> int:
 
 
 def _rmtree(path: Path) -> None:
-    def _on_error(func, p, _exc):
+    def _on_error(func, p, exc):
+        if isinstance(exc, FileNotFoundError):
+            return  # a disconnect and the index it stopped both delete the checkout
         Path(p).chmod(stat.S_IWRITE)
         func(p)
 

@@ -75,6 +75,47 @@ class JobStatus(StrEnum):
     FAILED = "failed"
 
 
+class CoChangeStatus(StrEnum):
+    """Where a repo's co-change counts stand; `counting` left behind by a crash means they can't be trusted."""
+
+    COUNTING = "counting"
+    READY = "ready"
+
+
+class BlastRadiusMethod(StrEnum):
+    """How a blast radius was ordered: a plain rule, or (once a repo has enough history) a model trained on it."""
+
+    RULES = "rules"
+    MODEL = "model"
+
+
+class RankingModelStatus(StrEnum):
+    """A repo's trained ranking model: used, or kept on record but not used because the rules did as well."""
+
+    ACTIVE = "active"
+    REJECTED = "rejected"
+
+
+class IndexStage(StrEnum):
+    """The step a running repository index is on, shown to members while it runs."""
+
+    DOWNLOADING = "downloading"  # cloning or fetching the code from GitHub
+    READING = "reading"  # parsing the files
+    SAVING = "saving"  # writing the graph
+    CLEANING = "cleaning"  # removing what a full rebuild no longer has
+    EMBEDDING = "embedding"  # making the code findable by meaning
+    HISTORY = "history"  # counting which files changed together (blast radius)
+    TRAINING = "training"  # training the repo's blast-radius model, when it's due
+
+
+class SlowService(StrEnum):
+    """An outside service a running index is waiting on for longer than usual."""
+
+    GITHUB = "github"
+    GRAPH_DATABASE = "graph_database"
+    EMBEDDINGS = "embeddings"
+
+
 class StatusCategory(StrEnum):
     """A board column."""
 

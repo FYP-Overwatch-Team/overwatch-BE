@@ -20,6 +20,7 @@ dependencies = [
     "argon2-cffi>=25.1.0",
     "email-validator>=2.3.0",
     "mcp>=2.3.0",
+    "lightgbm>=4.7.0",
 ]
 
 [dependency-groups]

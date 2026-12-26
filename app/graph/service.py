@@ -4,6 +4,7 @@ Node ids embed the repository name, so every call passes the authorised repo int
 store, which filters on it: an id from another repository finds nothing.
 """
 
+from app.core.config import get_settings
 from app.core.exceptions import NotFoundError
 from app.graph.schemas import MAX_EXPANDED, MAX_SOURCE_FILE_LINES, GraphViewBody
 from app.knowledge_graph.view.model import (
@@ -49,6 +50,7 @@ def view_options() -> dict:
         "page_size": caps.page_size,
         "max_nodes": caps.max_nodes,
         "max_expanded": MAX_EXPANDED,
+        "blast_radius_enabled": get_settings().blast_radius_enabled,
     }
 
 

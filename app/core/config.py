@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = ""
+    # Every graph write is bounded: one cut off by a dropped connection would otherwise keep its locks, and the
+    # retry waiting on them, forever. The database cancels and undoes a write that overruns.
+    neo4j_write_timeout_seconds: int = 120
+    # a pooled connection idle this long is checked before reuse, so one a network change killed isn't handed out
+    neo4j_liveness_check_seconds: int = 30
 
     # GitHub App (sign-in via user authorization, repo access via installations)
     github_app_client_id: str = ""
@@ -128,9 +133,32 @@ class Settings(BaseSettings):
 
     # Every git invocation is bounded; a hung clone must not pin a worker.
     git_command_timeout_seconds: int = 300
-    # A parse lock older than this is assumed to belong to a crashed run and
-    # can be reclaimed, so a restart mid-parse cannot wedge a repository.
+
+    # blast radius ("this file changed, what else usually changes?"); off until it's ready to show
+    blast_radius_enabled: bool = False
+    # how many recent commits are counted, a commit touching more files than this is a sweep (formatting,
+    # renames) and teaches nothing about which files belong together, and the most file pairs kept per repo
+    co_change_history_max_commits: int = 3000
+    co_change_max_files_per_commit: int = 50
+    # room for every pair in 3000 commits of the largest repos tried (up to 116,000); a full repo takes about 50 MB
+    co_change_pair_limit: int = 150_000
+    # once a repo nears its pair limit, pairs that changed together only once and not for this many days are
+    # forgotten, so files new to the repo still find room
+    co_change_prune_after_days: int = 180
+    # a repo with at least this many counted commits gets a ranking model trained on its own history,
+    # used only where it beats the plain rules on the repo's newest commits
+    blast_radius_model_min_commits: int = 200
+    # a repo's model is retrained after this many more counted commits; the new one replaces it only if it does better
+    blast_radius_model_retrain_commits: int = 100
+
+    # A re-index request finds a queued or running index older than this lost to a restart, and may queue another.
     parse_lock_stale_minutes: int = 15
+    # A running index records that it's alive, with its progress, this often, and sees whether it was cancelled.
+    index_heartbeat_seconds: float = 3
+    # An index silent this long is taken for dead (a restart, a crash): its lock can be reclaimed, and the
+    # recovery pass, every `index_recovery_interval_seconds`, restarts it once.
+    index_stale_seconds: int = 120
+    index_recovery_interval_seconds: int = 60
 
     # Where uploaded files (doc images) live: "local" (a folder, for dev), "s3" (AWS) or "r2" (Cloudflare).
     # Bucket credentials come from the standard AWS sources (env vars, instance role), never from here; an R2

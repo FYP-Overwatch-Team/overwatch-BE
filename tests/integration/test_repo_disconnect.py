@@ -1,5 +1,6 @@
 """Disconnecting a repository must leave nothing of it behind."""
 
+import shutil
 from datetime import datetime, timezone
 
 import pytest
@@ -9,6 +10,7 @@ from app.db import mongo
 from app.knowledge_graph.build.model import EdgeType, GraphDelta, GraphEdge, GraphNode, NodeLabel
 from app.knowledge_graph.facts import FileFacts
 from app.knowledge_graph.pipeline import IndexingPipeline, IndexResult
+from app.blast_radius import service as blast_radius
 from app.github import checkout as checkouts
 from app.services.facts_repository import InMemoryFactsStore, use_facts_store
 from app.db.knowledge_graph_store import (
@@ -50,6 +52,10 @@ async def seed_everything(user_id: str, facts, graph, checkout_root) -> None:
     checkout = checkouts.repo_workdir(REPO)
     (checkout / "src").mkdir(parents=True, exist_ok=True)
     (checkout / "src" / "a.py").write_text("x = 1\n")
+    await mongo.co_changes().insert_one({"repo": REPO, "a": "a.py", "b": "b.py", "count": 2, "last_at": now})
+    await mongo.file_changes().insert_one({"repo": REPO, "path": "a.py", "count": 2, "last_at": now})
+    await mongo.co_change_state().insert_one({"_id": REPO, "status": "ready", "commit": "sha-1"})
+    blast_radius.history_dir(REPO).mkdir(parents=True)
 
 
 @pytest.fixture
@@ -78,6 +84,11 @@ async def test_disconnect_removes_every_trace(client, stores, checkout_root):
     assert await facts.load_all(REPO) == {}
     assert await graph.node_ids(REPO) == set()
     assert not checkout.exists()  # the source code is gone from disk
+    # which files changed together, and the history copy they were counted from
+    assert await mongo.co_changes().count_documents({"repo": REPO}) == 0
+    assert await mongo.file_changes().count_documents({"repo": REPO}) == 0
+    assert await mongo.co_change_state().count_documents({"_id": REPO}) == 0
+    assert not blast_radius.history_dir(REPO).exists()
 
 
 async def test_disconnecting_mid_index_leaves_nothing_the_index_wrote(client, stores, checkout_root, monkeypatch):
@@ -86,7 +97,7 @@ async def test_disconnecting_mid_index_leaves_nothing_the_index_wrote(client, st
     user = await mongo.users().find_one({})
     await seed_everything(user["_id"], facts, graph, checkout_root)
 
-    async def disconnected_then_written(self, repo_full_name, workdir, version, *, full):
+    async def disconnected_then_written(self, repo_full_name, workdir, version, *, full, progress):
         """The disconnect's purge runs first; the index then writes what it had read."""
         assert (await client.delete(f"/github/repos/{REPO}", headers=headers)).status_code == 200
         await seed_everything("nobody", facts, graph, checkout_root)
@@ -100,6 +111,30 @@ async def test_disconnecting_mid_index_leaves_nothing_the_index_wrote(client, st
     assert await facts.load_all(REPO) == {}
     assert await graph.node_ids(REPO) == set()
     assert not checkouts.repo_workdir(REPO).exists()
+
+
+async def test_disconnecting_finishes_when_the_stopping_index_deletes_the_checkout_first(
+    client, stores, checkout_root, monkeypatch,
+):
+    facts, graph = stores
+    headers = auth_headers(await login(client))
+    user = await mongo.users().find_one({})
+    await seed_everything(user["_id"], facts, graph, checkout_root)
+    checkout = checkouts.repo_workdir(REPO)
+    assert checkout.exists()
+    rmtree = shutil.rmtree
+
+    def beaten_to_it(path, **options):
+        rmtree(path)
+        rmtree(path, **options)
+
+    monkeypatch.setattr(shutil, "rmtree", beaten_to_it)
+
+    resp = await client.delete(f"/github/repos/{REPO}", headers=headers)
+
+    assert resp.status_code == 200
+    assert not checkout.exists()
+    assert await mongo.co_changes().count_documents({"repo": REPO}) == 0
 
 
 async def test_disconnecting_an_unconnected_repository_is_a_404(client, stores, checkout_root):

@@ -4,10 +4,11 @@ A repo doc belongs to one workspace. Several workspaces can connect the same rep
 the checkout, facts and graph are keyed by repo name and shared between them.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from pymongo import ReturnDocument
 
+from app.core.config import get_settings
 from app.core.constants import AccessStatus, JobStatus
 from app.core.exceptions import ForbiddenError, NotFoundError
 from app.core.repo_identity import validate_repo_full_name
@@ -36,7 +37,56 @@ async def get_readable(workspace_id: str, repo_full_name: str) -> dict:
 
 
 async def list_for_workspace(workspace_id: str) -> list[dict]:
-    return [doc async for doc in mongo.repos().find({"workspace_id": workspace_id}).sort("connected_at", 1)]
+    """The workspace's repos, each one being indexed with how far its index has got (`progress`)."""
+    repos = [doc async for doc in mongo.repos().find({"workspace_id": workspace_id}).sort("connected_at", 1)]
+    running = [repo["repo_full_name"] for repo in repos if repo["parse_status"] in (JobStatus.PENDING, JobStatus.IN_PROGRESS)]
+    if not running:
+        return repos
+    now = utcnow()
+    locks = {
+        lock["_id"]: lock
+        async for lock in mongo.index_locks().find(
+            {"_id": {"$in": running}, **live_index_lock()},
+            {"started_at": 1, "progress": 1, "cancel_requested_at": 1},
+        )
+    }
+    for repo in repos:
+        if lock := locks.get(repo["repo_full_name"]):
+            repo["progress"] = {
+                **(lock.get("progress") or {}),
+                # elapsed by the server's clock, so a browser's wrong clock can't skew it
+                "elapsed_seconds": max(0, int((now - _aware(lock["started_at"])).total_seconds())),
+                "cancel_requested": lock.get("cancel_requested_at") is not None,
+            }
+    return repos
+
+
+def live_index_lock() -> dict:
+    """Matches an indexing lock whose run is alive: held, and beating within `index_stale_seconds`."""
+    return {"started_at": {"$ne": None}, "heartbeat_at": {"$gte": _stale_before()}}
+
+
+def reclaimable_index_lock() -> dict:
+    """Matches an indexing lock nobody holds, or whose run stopped beating (a crash, a restart)."""
+    return {"$or": [{"started_at": None}, {"heartbeat_at": {"$not": {"$gte": _stale_before()}}}]}
+
+
+def _stale_before() -> datetime:
+    return utcnow() - timedelta(seconds=get_settings().index_stale_seconds)
+
+
+def _aware(moment: datetime) -> datetime:
+    # the app's client reads datetimes back UTC-aware; the tests' mongomock hands them back naive
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+async def request_index_cancel(repo_full_name: str) -> bool:
+    """Ask the repo's running index to stop, and drop what's queued behind it; False if none is running."""
+    result = await mongo.index_locks().update_one(
+        {"_id": repo_full_name, **live_index_lock()},
+        {"$set": {"cancel_requested_at": utcnow(), "sync_requested_at": None, "pending_full": False}},
+    )
+    return result.matched_count > 0
 
 
 async def insert(doc: dict) -> None:

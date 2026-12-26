@@ -10,6 +10,7 @@ from typing import Protocol
 
 from app.knowledge_graph.build.model import GraphDelta
 from app.knowledge_graph.facts import FileFacts
+from app.knowledge_graph.progress import IndexProgress
 from app.knowledge_graph.view.model import RollupEdge, ViewNode
 
 
@@ -58,8 +59,12 @@ class KnowledgeGraphStore(Protocol):
     async def ensure_schema(self) -> None:
         """Create constraints and indexes. Idempotent; safe on every boot."""
 
-    async def apply(self, delta: GraphDelta) -> None:
+    async def apply(self, delta: GraphDelta, progress: IndexProgress | None = None) -> None:
         """Write upserts and deletions for one repository."""
+
+    async def replace(self, delta: GraphDelta, progress: IndexProgress | None = None) -> None:
+        """Make the repository's graph exactly the delta's upserts. What isn't in it is removed only
+        after everything in it is written, so a replace that stops part way leaves the old graph whole."""
 
     async def delete_repository(self, repo_full_name: str) -> None:
         """Remove a repository's graph entirely."""
@@ -104,6 +109,15 @@ class KnowledgeGraphStore(Protocol):
         limit: int = 200,
     ) -> dict:
         """What a node references and what references it."""
+
+    async def linked_files(
+        self, repo_full_name: str, paths: Sequence[str], *, limit: int = 200,
+    ) -> dict[str, int]:
+        """Other files tied to these by code, each with how many ties, most first.
+
+        A tie is an import either way, a call, render, extend or implement between code in
+        the two files, or an HTTP route one file serves and the other requests.
+        """
 
     async def existing_edges(
         self, repo_full_name: str, edges: Sequence[tuple[str, str, str]],
