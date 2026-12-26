@@ -8,6 +8,7 @@ workspace that connected the repo:
   and is reclaimable, and the recovery pass restarts that index once
 - a member can cancel: the run stops within a heartbeat, and the graph it had stays
 - a push that arrives mid-index is recorded and run before the lock is released
+- a cancel drops the work queued before it; what's asked for after it (a repo connected again) still runs
 
 The indexing itself lives in `app/knowledge_graph/pipeline.py`; this module
 owns when it runs and what happens if it fails or stops.
@@ -80,6 +81,7 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
     stopped: dict[str, str] = {}
     work = asyncio.create_task(_run_claimed(repo_full_name, full, progress))
     watcher = asyncio.create_task(_watch(repo_full_name, run_id, progress, work, stopped))
+    was_cancelled = False
     try:
         await work
     except asyncio.CancelledError:
@@ -89,22 +91,27 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
             raise
         if stopped.get("reason") == _CANCELLED:
             logger.info("index_cancelled", repo=repo_full_name, stage=progress.stage)
-            await _release_cancelled(repo_full_name, run_id, graph_touched=progress.graph_touched)
+            was_cancelled = await _release_cancelled(repo_full_name, run_id, graph_touched=progress.graph_touched)
         else:
             logger.warning("index_taken_over", repo=repo_full_name)  # the run that took the lock carries on
     except Exception as exc:
         logger.exception("index_failed", repo=repo_full_name)
-        await _release(
+        was_cancelled = await _release(
             repo_full_name, run_id, JobStatus.FAILED, error=_failure_message(exc),
             graph_incomplete=progress.graph_touched,
         )
     else:
-        await _release(repo_full_name, run_id, JobStatus.DONE)
+        was_cancelled = await _release(repo_full_name, run_id, JobStatus.DONE)
     finally:
         watcher.cancel()
     # disconnected everywhere while it ran (a disconnect also cancels it): the purge has been, so what this run wrote goes too
     if await repository.find_any(repo_full_name) is None:
         await github_service.purge(repo_full_name)
+    elif was_cancelled:
+        pending_full = await _take_pending(repo_full_name)
+        if pending_full is not None:
+            logger.info("index_restarted_after_cancel", repo=repo_full_name, full=pending_full)
+            await run_index(repo_full_name, full=pending_full)
 
 
 async def _run_claimed(repo_full_name: str, full: bool, progress: IndexProgress) -> None:
@@ -274,8 +281,9 @@ async def _claim(repo_full_name: str, run_id: str) -> bool:
 async def _release(
     repo_full_name: str, run_id: str | None, status: str, error: str | None = None,
     *, cancelled: bool = False, graph_incomplete: bool = False,
-) -> None:
+) -> bool:
     """Free the lock and record how the run ended, unless the lock was taken over (that run reports instead).
+    Returns whether a cancel was asked for, which a run can end without noticing.
 
     `run_id` None frees whatever holds it: the recovery pass giving up on a dead run.
     """
@@ -288,20 +296,21 @@ async def _release(
         }},
     )
     if freed is None and run_id is not None:
-        return
+        return False
     fields: dict[str, Any] = {
         "parse_status": status, "parse_error": error, "parse_started_at": None, "index_cancelled": cancelled,
     }
     if graph_incomplete:
         fields["graph_incomplete"] = True
     await repository.update_all(repo_full_name, fields)
+    return freed is not None and freed.get("cancel_requested_at") is not None
 
 
-async def _release_cancelled(repo_full_name: str, run_id: str, *, graph_touched: bool) -> None:
+async def _release_cancelled(repo_full_name: str, run_id: str, *, graph_touched: bool) -> bool:
     """A cancelled re-index leaves the repo indexed, on the graph it had; a cancelled first index failed."""
     repo = await repository.find_any(repo_full_name)
     indexed = repo is not None and repo.get("indexed_at") is not None
-    await _release(
+    return await _release(
         repo_full_name, run_id, JobStatus.DONE if indexed else JobStatus.FAILED,
         error=None if indexed else INDEX_CANCELLED, cancelled=True, graph_incomplete=graph_touched,
     )
@@ -346,10 +355,13 @@ async def _record_pending(repo_full_name: str, full: bool) -> None:
 
 
 async def _take_pending(repo_full_name: str) -> bool | None:
-    """Atomically claim and clear queued work. Returns whether it's a full index, or None."""
+    """Atomically claim and clear queued work. Returns whether it's a full index, or None.
+
+    Work still queued after a cancel was asked for since, so that cancel isn't meant for it.
+    """
     doc = await mongo.index_locks().find_one_and_update(
         {"_id": repo_full_name, "sync_requested_at": {"$ne": None}},
-        {"$set": {"sync_requested_at": None, "pending_full": False}},
+        {"$set": {"sync_requested_at": None, "pending_full": False, "cancel_requested_at": None}},
     )
     return None if doc is None else bool(doc.get("pending_full"))
 

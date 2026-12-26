@@ -467,6 +467,88 @@ async def test_cancelling_a_first_index_fails_it_plainly(fast_heartbeat, monkeyp
     assert doc["index_cancelled"] is True
 
 
+async def _reconnect() -> None:
+    await github_service.disconnect(USER, REPO)
+    await _insert_repo()
+    await jobs.run_index(REPO, full=True)  # what connecting queues, behind the run still stopping
+
+
+async def test_a_repo_reconnected_while_its_old_index_stops_is_indexed_again(fast_heartbeat, monkeypatch):
+    calls: list[bool] = []
+    started = asyncio.Event()
+
+    async def index(repo_full_name, *, full, progress):
+        calls.append(full)
+        if len(calls) == 1:
+            started.set()
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(jobs, "_index", index)
+    await _insert_repo()
+    run = asyncio.create_task(jobs.run_index(REPO))
+    await started.wait()
+
+    await _reconnect()
+    await asyncio.wait_for(run, 5)
+
+    doc = await _repo_doc()
+    assert calls == [False, True]
+    assert (doc["parse_status"], doc["parse_error"], doc["index_cancelled"]) == ("done", None, False)
+    assert (await _lock())["started_at"] is None
+
+
+async def test_a_reconnected_repo_is_indexed_when_its_old_index_fails_on_the_purged_files(monkeypatch):
+    calls: list[bool] = []
+
+    async def index(repo_full_name, *, full, progress):
+        calls.append(full)
+        if len(calls) == 1:
+            await _reconnect()
+            raise FileNotFoundError("the checkout is gone")
+
+    monkeypatch.setattr(jobs, "_index", index)
+    await _insert_repo()
+
+    await jobs.run_index(REPO)
+
+    assert calls == [False, True]
+    assert (await _repo_doc())["parse_status"] == "done"
+
+
+async def test_an_old_cancel_doesnt_stop_the_index_a_reconnect_queued(monkeypatch):
+    monkeypatch.setenv("INDEX_HEARTBEAT_SECONDS", "0.2")
+    get_settings.cache_clear()
+    finished: list[bool] = []
+
+    async def index(repo_full_name, *, full, progress):
+        if not finished:
+            await _reconnect()  # the old run ends before it notices the cancel
+        else:
+            await asyncio.sleep(0.5)  # long enough for a heartbeat
+        finished.append(full)
+
+    monkeypatch.setattr(jobs, "_index", index)
+    await _insert_repo()
+
+    await asyncio.wait_for(jobs.run_index(REPO), 5)
+
+    assert finished == [False, True]
+    assert (await _repo_doc())["parse_status"] == "done"
+
+
+async def test_cancelling_drops_what_was_queued_before_it(fast_heartbeat, monkeypatch):
+    await _insert_repo()
+    run = await _start_blocked_run(monkeypatch)
+    await jobs.run_index(REPO, full=True)
+
+    await github_service.cancel_index(USER, REPO)
+    await asyncio.wait_for(run, 5)
+
+    lock = await _lock()
+    assert (lock["sync_requested_at"], lock["pending_full"]) == (None, False)
+    assert (await _repo_doc())["parse_error"] == jobs.INDEX_CANCELLED
+
+
 async def test_the_next_index_clears_the_cancelled_note(record_index_calls):
     await _insert_repo(index_cancelled=True)
 

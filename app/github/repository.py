@@ -81,9 +81,10 @@ def _aware(moment: datetime) -> datetime:
 
 
 async def request_index_cancel(repo_full_name: str) -> bool:
-    """Ask the repo's running index to stop; False if none is running."""
+    """Ask the repo's running index to stop, and drop what's queued behind it; False if none is running."""
     result = await mongo.index_locks().update_one(
-        {"_id": repo_full_name, **live_index_lock()}, {"$set": {"cancel_requested_at": utcnow()}},
+        {"_id": repo_full_name, **live_index_lock()},
+        {"$set": {"cancel_requested_at": utcnow(), "sync_requested_at": None, "pending_full": False}},
     )
     return result.matched_count > 0
 
