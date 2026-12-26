@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import structlog
 
-from app.connectors.oauth import OAuth2Flow, http
+from app.connectors.oauth import OAuth2Flow, send
 from app.core.constants import ConnectionStatus
 from app.core.exceptions import ExternalServiceError, ForbiddenError, UnauthorizedError
 from app.db import oauth_tokens
@@ -34,7 +34,7 @@ class NativeOAuth:
         token = await oauth_tokens.get_fresh_access_token(conn["workspace_id"], self.credential, self.flow.refresh)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", **kwargs.pop("headers", {})}
         for attempt in range(2):
-            resp = await http.request(method, url, headers=headers, **kwargs)
+            resp = await send(provider, method, url, headers=headers, **kwargs)
             log_call(logger, f"{provider}_api_call", method, httpx.URL(url).path, resp)
             if resp.status_code != 429 or attempt:
                 break

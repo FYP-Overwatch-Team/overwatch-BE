@@ -1,7 +1,7 @@
 """One OAuth2 authorization-code flow for every provider; each supplies an `OAuthConfig`."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 import structlog
@@ -13,6 +13,14 @@ from app.integrations.http_log import log_call
 logger = structlog.get_logger("app.connectors")
 
 http = httpx.AsyncClient(timeout=15)
+
+
+async def send(provider: str, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    """One request to a provider; a network failure is an `ExternalServiceError`, which callers already handle."""
+    try:
+        return await http.request(method, url, **kwargs)
+    except httpx.HTTPError as exc:
+        raise ExternalServiceError(f"{provider} is unreachable") from exc
 
 
 @dataclass(frozen=True)
@@ -77,9 +85,10 @@ class OAuth2Flow:
     async def _token_request(self, payload: dict) -> dict:
         client_id, client_secret = self._client()
         if self.config.client_auth == "basic_form":
-            resp = await http.post(self.config.token_url, data=payload, auth=(client_id, client_secret))
+            resp = await send(self.config.provider, "POST", self.config.token_url, data=payload, auth=(client_id, client_secret))
         else:
-            resp = await http.post(self.config.token_url, json={**payload, "client_id": client_id, "client_secret": client_secret})
+            credentials = {"client_id": client_id, "client_secret": client_secret}
+            resp = await send(self.config.provider, "POST", self.config.token_url, json={**payload, **credentials})
         log_call(logger, f"{self.config.provider}_api_call", "POST", "/oauth/token", resp)
         if resp.status_code == 429 or resp.is_server_error:
             # an outage says nothing about the refresh token, which stays good for the next try
