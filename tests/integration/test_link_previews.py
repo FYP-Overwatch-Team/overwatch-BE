@@ -68,6 +68,17 @@ async def test_private_addresses_are_refused_even_through_a_redirect(client):
     assert [r.json()["meta"]["error_code"] for r in (redirected, direct, odd_port, not_web)] == ["link_not_allowed"] * 4
 
 
+@pytest.mark.parametrize("url", ["http://docs.example.com:99999/x", "http://[docs.example.com/x", "https://docs.example.com/a\x00b"])
+async def test_a_malformed_link_is_refused(client, url):
+    headers = auth_headers(await login(client))
+    with respx.mock as router:
+        router.get("https://docs.example.com/go").mock(return_value=Response(302, headers={"location": "http://docs.example.com:99999/"}))
+        refused = await get(client, headers, url)
+        redirected = await get(client, headers, "https://docs.example.com/go")
+    assert refused.json()["meta"]["error_code"] == "link_not_allowed"
+    assert redirected.json()["meta"]["error_code"] == "link_not_allowed"
+
+
 async def test_a_site_that_fails_gives_an_empty_preview_and_previews_need_a_workspace(client):
     headers = auth_headers(await login(client))
 
