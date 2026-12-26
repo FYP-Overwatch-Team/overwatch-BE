@@ -234,6 +234,16 @@ async def push(confluence: FakeConfluence) -> None:
         await doc_sync.push_due()
 
 
+async def test_a_deleted_workspaces_edits_are_not_sent(client, confluence, synced):
+    await save(client, synced, (await node("3"))["_id"], "Edited, then the workspace was deleted")
+    await mongo.workspaces().update_one({"_id": synced["X-Workspace-Id"]}, {"$set": {"deleted_at": utcnow()}})
+
+    await push(confluence)
+
+    assert confluence.puts == []
+    assert (await node("3"))["push_state"] == "pending"
+
+
 async def test_edits_settle_then_go_back_as_one_version(client, confluence, synced):
     page_id = (await node("3"))["_id"]
     await save(client, synced, page_id, "Use Mongo, sharded")

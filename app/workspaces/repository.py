@@ -58,6 +58,10 @@ async def live_ids(workspace_ids: Iterable[str]) -> set[str]:
     return {doc["_id"] async for doc in mongo.workspaces().find({"_id": {"$in": ids}, **LIVE}, {"_id": 1})}
 
 
+async def deleted_ids() -> list[str]:
+    return await mongo.workspaces().distinct("_id", {"deleted_at": {"$ne": None}})
+
+
 async def rename(workspace_id: str, name: str) -> None:
     await mongo.workspaces().update_one({"_id": workspace_id}, {"$set": {"name": name, "updated_at": utcnow()}})
 
