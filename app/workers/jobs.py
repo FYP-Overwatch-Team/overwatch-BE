@@ -104,10 +104,7 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
         was_cancelled = await _release(repo_full_name, run_id, JobStatus.DONE)
     finally:
         watcher.cancel()
-    # disconnected everywhere while it ran (a disconnect also cancels it): the purge has been, so what this run wrote goes too
-    if await repository.find_any(repo_full_name) is None:
-        await github_service.purge(repo_full_name)
-    elif was_cancelled:
+    if was_cancelled:
         pending_full = await _take_pending(repo_full_name)
         if pending_full is not None:
             logger.info("index_restarted_after_cancel", repo=repo_full_name, full=pending_full)
@@ -287,6 +284,13 @@ async def _release(
 
     `run_id` None frees whatever holds it: the recovery pass giving up on a dead run.
     """
+    # disconnected everywhere while it ran: the purge has been, so what this run wrote goes too, before a
+    # repo connected again can be indexed
+    if await repository.find_any(repo_full_name) is None:
+        try:
+            await github_service.purge(repo_full_name)
+        except Exception:
+            logger.exception("index_purge_failed", repo=repo_full_name)
     owner = {} if run_id is None else {"run_id": run_id}
     freed = await mongo.index_locks().find_one_and_update(
         {"_id": repo_full_name, **owner},
@@ -357,11 +361,11 @@ async def _record_pending(repo_full_name: str, full: bool) -> None:
 async def _take_pending(repo_full_name: str) -> bool | None:
     """Atomically claim and clear queued work. Returns whether it's a full index, or None.
 
-    Work still queued after a cancel was asked for since, so that cancel isn't meant for it.
+    None too for a run told to stop: what's queued by then was asked for since, and runs once that run has ended.
     """
     doc = await mongo.index_locks().find_one_and_update(
-        {"_id": repo_full_name, "sync_requested_at": {"$ne": None}},
-        {"$set": {"sync_requested_at": None, "pending_full": False, "cancel_requested_at": None}},
+        {"_id": repo_full_name, "sync_requested_at": {"$ne": None}, "cancel_requested_at": None},
+        {"$set": {"sync_requested_at": None, "pending_full": False}},
     )
     return None if doc is None else bool(doc.get("pending_full"))
 

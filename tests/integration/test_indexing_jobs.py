@@ -536,6 +536,63 @@ async def test_an_old_cancel_doesnt_stop_the_index_a_reconnect_queued(monkeypatc
     assert (await _repo_doc())["parse_status"] == "done"
 
 
+async def test_a_run_told_to_stop_leaves_what_is_queued_for_after_it():
+    """Taken by a run about to be stopped, it would be lost with it."""
+    await _insert_repo()
+    await _hold_lock(utcnow())
+    await repository.request_index_cancel(REPO)
+    await jobs.run_index(REPO, full=True)
+
+    while_stopping = await jobs._take_pending(REPO)
+    was_cancelled = await jobs._release(REPO, "another-run", "done")
+
+    assert (while_stopping, was_cancelled, await jobs._take_pending(REPO)) == (None, True, True)
+
+
+async def test_a_reconnected_repo_isnt_indexed_until_the_old_index_has_cleaned_up(monkeypatch):
+    events: list[str] = []
+    queued: list[asyncio.Task] = []
+
+    async def index(repo_full_name, *, full, progress):
+        events.append("index")
+        if len(events) == 1:
+            await github_service.disconnect(USER, REPO)
+
+    async def purge(repo_full_name):
+        events.append("purge")
+        if events.count("purge") == 2:  # the old index's own, after the disconnect's
+            await _insert_repo()
+            queued.append(asyncio.create_task(jobs.run_index(REPO, full=True)))
+            await asyncio.sleep(0.05)
+        events.append("purged")
+
+    monkeypatch.setattr(jobs, "_index", index)
+    monkeypatch.setattr(github_service, "purge", purge)
+    await _insert_repo()
+
+    await jobs.run_index(REPO)
+    await asyncio.gather(*queued)
+
+    assert events == ["index", "purge", "purged", "purge", "purged", "index"]
+    assert (await _repo_doc())["parse_status"] == "done"
+
+
+async def test_a_failed_clean_up_still_frees_the_lock(monkeypatch):
+    async def index(repo_full_name, *, full, progress):
+        await mongo.repos().delete_many({"repo_full_name": repo_full_name})
+
+    async def purge(repo_full_name):
+        raise ServiceUnavailable("down")
+
+    monkeypatch.setattr(jobs, "_index", index)
+    monkeypatch.setattr(github_service, "purge", purge)
+    await _insert_repo()
+
+    await jobs.run_index(REPO)
+
+    assert (await _lock())["started_at"] is None
+
+
 async def test_cancelling_drops_what_was_queued_before_it(fast_heartbeat, monkeypatch):
     await _insert_repo()
     run = await _start_blocked_run(monkeypatch)

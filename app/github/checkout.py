@@ -95,7 +95,9 @@ async def sanitize_existing_checkouts() -> int:
 
 
 def _rmtree(path: Path) -> None:
-    def _on_error(func, p, _exc):
+    def _on_error(func, p, exc):
+        if isinstance(exc, FileNotFoundError):
+            return  # a disconnect and the index it stopped both delete the checkout
         Path(p).chmod(stat.S_IWRITE)
         func(p)
 

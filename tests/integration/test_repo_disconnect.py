@@ -1,5 +1,6 @@
 """Disconnecting a repository must leave nothing of it behind."""
 
+import shutil
 from datetime import datetime, timezone
 
 import pytest
@@ -85,6 +86,30 @@ async def test_disconnect_removes_every_trace(client, stores, checkout_root):
     assert await mongo.file_changes().count_documents({"repo": REPO}) == 0
     assert await mongo.co_change_state().count_documents({"_id": REPO}) == 0
     assert not blast_radius.history_dir(REPO).exists()
+
+
+async def test_disconnecting_finishes_when_the_stopping_index_deletes_the_checkout_first(
+    client, stores, checkout_root, monkeypatch,
+):
+    facts, graph = stores
+    headers = auth_headers(await login(client))
+    user = await mongo.users().find_one({})
+    await seed_everything(user["_id"], facts, graph, checkout_root)
+    checkout = checkouts.repo_workdir(REPO)
+    assert checkout.exists()
+    rmtree = shutil.rmtree
+
+    def beaten_to_it(path, **options):
+        rmtree(path)
+        rmtree(path, **options)
+
+    monkeypatch.setattr(shutil, "rmtree", beaten_to_it)
+
+    resp = await client.delete(f"/github/repos/{REPO}", headers=headers)
+
+    assert resp.status_code == 200
+    assert not checkout.exists()
+    assert await mongo.co_changes().count_documents({"repo": REPO}) == 0
 
 
 async def test_disconnecting_an_unconnected_repository_is_a_404(client, stores, checkout_root):
