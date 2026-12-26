@@ -228,6 +228,11 @@ def chat_threads():
     return get_db()["chat_threads"]
 
 
+def meetings():
+    """Meetings members shared, with their transcript or notes: a source decisions can quote."""
+    return get_db()["meetings"]
+
+
 def chat_questions():
     """Questions raised in a chat conversation but not settled there, listed in the channel's daily digest."""
     return get_db()["chat_questions"]
@@ -406,6 +411,7 @@ async def ensure_indexes() -> None:
     # a decision by its short id (D-31)
     await decisions().create_index([("workspace_id", 1), ("number", 1)])
     await decision_scans().create_index([("workspace_id", 1), ("ref_id", 1)], unique=True)
+    await meetings().create_index([("workspace_id", 1), ("held_at", -1)])
     await decision_checks().create_index([("workspace_id", 1), ("ref_id", 1)], unique=True)
     # a member's connected AI tools, a workspace's (to revoke when someone leaves), and the token lookup on every MCP call
     await mcp_grants().create_index([("user_id", 1), ("created_at", -1)])

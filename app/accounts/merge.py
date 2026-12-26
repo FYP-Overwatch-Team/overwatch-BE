@@ -33,6 +33,7 @@ USER_FIELDS: list[tuple[Callable, str]] = [
     (mongo.workspace_invites, "accepted_by"),
     (mongo.repos, "connected_by"),
     (mongo.connections, "connected_by"),
+    (mongo.meetings, "shared_by"),
     (mongo.work_items, "created_by"),
     (mongo.documents, "created_by"),
     (mongo.documents, "updated_by"),

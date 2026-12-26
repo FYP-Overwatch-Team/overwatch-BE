@@ -112,6 +112,7 @@ async def test_proving_another_accounts_email_merges_it_in(client, outbox):
     acme = await team(client, alice)
     await join(client, alice, ada, acme, role="admin")
     await mongo.work_items().insert_one({"_id": "item-1", "workspace_id": ada_id, "created_by": ada_id, "assignee": {"id": ada_id, "name": "Ada Lovelace"}})
+    await mongo.meetings().insert_one({"_id": "meeting-1", "workspace_id": ada_id, "shared_by": ada_id})
 
     proposed = await prove_email(client, outbox, alice)
     assert proposed["outcome"] == "merge_required"
@@ -131,6 +132,7 @@ async def test_proving_another_accounts_email_merges_it_in(client, outbox):
     assert kept["personal"] is False and kept["name"].endswith("(from @ada)")
     assert await mongo.workspace_members().find_one({"workspace_id": ada_id, "user_id": "id-alice", "role": "owner"})
     assert (await mongo.work_items().find_one({"_id": "item-1"}))["assignee"] == {"id": "id-alice", "name": "Ada Lovelace"}
+    assert (await mongo.meetings().find_one({"_id": "meeting-1"}))["shared_by"] == "id-alice"
     # ada's own password still signs in, now to the merged account
     assert auth_headers((await sign_in(client, EMAIL, PASSWORD)).json()["data"]["access_token"])["X-Workspace-Id"] == "id-alice"
     # the absorbed account's leftover access token reaches nothing
