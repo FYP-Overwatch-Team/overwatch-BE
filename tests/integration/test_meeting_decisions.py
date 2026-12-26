@@ -3,6 +3,7 @@
 import json
 
 from app.db import mongo
+from app.decisions import quotes
 from tests.integration.test_meetings_api import shared
 from tests.integration.test_work_items_api import signed_in
 from tests.integration.test_workspaces import user
@@ -107,3 +108,33 @@ async def test_a_blank_question_is_skipped(client, fake_llm):
 
     assert resp.status_code == 201, resp.json()
     assert [d["title"] for d in resp.json()["data"]] == ["Session length"]
+
+
+async def test_an_open_question_nobody_acted_on_can_be_dismissed(client, fake_llm):
+    headers = await signed_in(client)
+    meeting = await shared(client, headers, text=TRANSCRIPT)
+    fake_llm.stream_response = reply(decisions=())
+    [question] = (await find(client, headers, meeting)).json()["data"]
+
+    resp = await client.post(f"/decisions/{question['id']}/dismiss", headers=headers)
+
+    assert resp.status_code == 200, resp.json()
+    assert await mongo.decisions().count_documents({}) == 0
+    scan = await mongo.decision_scans().find_one({"ref_id": meeting["id"]})
+    assert scan["dismissed_quotes"] == [quotes.fingerprint(RAISED)]
+
+
+async def test_a_question_someone_moved_or_recorded_is_kept(client, fake_llm):
+    headers = await signed_in(client)
+    meeting = await shared(client, headers, text=TRANSCRIPT)
+    fake_llm.stream_response = reply(decisions=())
+    [moved] = (await find(client, headers, meeting)).json()["data"]
+    for status in ("rejected", "open"):
+        await client.post(f"/decisions/{moved['id']}/status", json={"status": status}, headers=headers)
+    recorded = (await client.post("/decisions", json={
+        "title": "Exports", "statement": RAISED, "evidence": [{"kind": "meeting", "ref_id": meeting["id"], "quote": RAISED}],
+    }, headers=headers)).json()["data"]
+
+    refused = [await client.post(f"/decisions/{d['id']}/dismiss", headers=headers) for d in (moved, recorded)]
+
+    assert [r.status_code for r in refused] == [404, 404]

@@ -250,12 +250,18 @@ async def dismiss_many(member: dict, decision_ids: list[str]) -> int:
 
 async def dismiss(member: dict, decision_id: str, *, remember: bool = True) -> None:
     """"Not a decision": the suggestion goes, and its quote isn't suggested from that source again.
-    One an AI tool recorded goes the same way, and that tool isn't let record it again, unless `remember` is off
+    So does an open question found in a meeting, until someone moves it. One an AI tool recorded goes the same way, and that tool isn't let record it again, unless `remember` is off
     (its recorder took it back to correct it)."""
     workspace_id = member["workspace_id"]
     decision = await mongo.decisions().find_one_and_delete({
         "_id": decision_id, "workspace_id": workspace_id,
-        "origin": {"$in": [DecisionOrigin.SUGGESTED, DecisionOrigin.AGENT]}, "status": DecisionStatus.PROPOSED,
+        "$or": [
+            {"origin": {"$in": [DecisionOrigin.SUGGESTED, DecisionOrigin.AGENT]}, "status": DecisionStatus.PROPOSED},
+            {
+                "origin": DecisionOrigin.SUGGESTED, "status": DecisionStatus.OPEN,
+                "evidence.0.kind": EvidenceKind.MEETING, "history.1": {"$exists": False},
+            },
+        ],
     })
     if decision is None:
         raise NotFoundError("no suggestion waiting to be reviewed", error_code="suggestion_not_found")
