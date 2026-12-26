@@ -33,18 +33,34 @@ USER_FIELDS: list[tuple[Callable, str]] = [
     (mongo.workspace_invites, "accepted_by"),
     (mongo.repos, "connected_by"),
     (mongo.connections, "connected_by"),
+    (mongo.meetings, "shared_by"),
     (mongo.work_items, "created_by"),
     (mongo.documents, "created_by"),
     (mongo.documents, "updated_by"),
     (mongo.documents, "archived_by"),
     (mongo.doc_attachments, "created_by"),
     (mongo.chat_conversations, "user_id"),
+    (mongo.chat_proposals, "user_id"),
+    (mongo.chat_questions, "acted_by"),
+    (mongo.decisions, "owner_id"),
+    (mongo.decisions, "created_by"),
+    (mongo.decision_attachments, "created_by"),
+    (mongo.mcp_grants, "user_id"),
+    (mongo.oauth_requests, "user_id"),
+    (mongo.llm_usage, "user_id"),
+    (mongo.ai_actions, "user_id"),
+]
+# (collection, array, field) triples: a user id inside each entry of an array
+ENTRY_FIELDS: list[tuple[Callable, str, str]] = [
+    (mongo.decisions, "history", "by"),
+    (mongo.decisions, "evidence", "added_by"),
 ]
 # (collection, embedded person) pairs: `{id, name}` copies whose name follows the merged profile
 PEOPLE: list[tuple[Callable, str]] = [
     (mongo.work_items, "assignee"),
     (mongo.work_items, "reporter"),
     (mongo.work_item_comments, "author"),
+    (mongo.decision_comments, "author"),
     (mongo.documents, "author"),
 ]
 # identity fields that move from the absorbed account when the survivor lacks them
@@ -80,6 +96,29 @@ async def _move_memberships(survivor_id: str, absorbed_id: str) -> int:
     return moved
 
 
+async def _move_entries(survivor_id: str, absorbed_id: str, collection: Callable, array: str, field: str) -> int:
+    """Rewrite the id in every entry of `array`; each pass reaches one entry per document."""
+    moved = 0
+    while True:
+        result = await collection().update_many({f"{array}.{field}": absorbed_id}, {"$set": {f"{array}.$.{field}": survivor_id}})
+        if not result.modified_count:
+            return moved
+        moved += result.modified_count
+
+
+async def _move_reactions(survivor_id: str, absorbed_id: str) -> int:
+    """Hand over the reactions on decision messages; one both accounts left counts once."""
+    reacted = {"reactions": {"$elemMatch": {"user_ids": absorbed_id}}}
+    comments, moved = mongo.decision_comments(), 0
+    while True:
+        # added before the old id goes, so a merge stopped in between still finds the reaction
+        await comments.update_many(reacted, {"$addToSet": {"reactions.$.user_ids": survivor_id}})
+        result = await comments.update_many(reacted, {"$pull": {"reactions.$.user_ids": absorbed_id}})
+        if not result.modified_count:
+            return moved
+        moved += result.modified_count
+
+
 async def absorbed_workspace_name(absorbed: dict) -> str | None:
     """What the absorbed account's personal workspace is called once it's an ordinary workspace; None without one."""
     workspace = await mongo.workspaces().find_one({"_id": absorbed["_id"], "personal": True})
@@ -113,6 +152,9 @@ async def run(merge: dict) -> dict[str, int]:
     for collection, field in USER_FIELDS:
         result = await collection().update_many({field: absorbed_id}, {"$set": {field: survivor_id}})
         moved[f"{collection.__name__}.{field}"] = result.modified_count
+    for collection, array, field in ENTRY_FIELDS:
+        moved[f"{collection.__name__}.{array}.{field}"] = await _move_entries(survivor_id, absorbed_id, collection, array, field)
+    moved["decision_comments.reactions"] = await _move_reactions(survivor_id, absorbed_id)
     for collection, person in PEOPLE:
         changes = {f"{person}.id": survivor_id, f"{person}.name": name}
         if person == "author" and collection is mongo.documents:

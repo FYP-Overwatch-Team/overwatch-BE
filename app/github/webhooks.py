@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.core.constants import AccessStatus, ConnectionStatus, Provider
 from app.core.exceptions import UnauthorizedError
 from app.core.responses import api_router
+from app.core.security import same_secret
 from app.core.time import utcnow
 from app.db import mongo, oauth_tokens
 from app.github import repository
@@ -34,7 +35,7 @@ def verify_signature(raw_body: bytes, signature_header: str | None) -> bool:
     if not secret or not signature_header or not signature_header.startswith("sha256="):
         return False
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(signature_header.removeprefix("sha256="), expected)
+    return same_secret(signature_header.removeprefix("sha256="), expected)
 
 
 @router.post("/github")

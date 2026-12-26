@@ -156,6 +156,49 @@ async def test_every_workspace_with_the_repo_sees_the_index_result(record_index_
     assert [doc["parse_status"] async for doc in mongo.repos().find({"repo_full_name": REPO})] == ["done", "done"]
 
 
+async def test_a_push_arriving_as_the_index_finishes_is_still_run(record_index_calls, monkeypatch):
+    """Recorded after the holder last looked for work, but before it gives up the lock."""
+    await _insert_repo()
+    take_pending, late, index, statuses = jobs._take_pending, iter([True]), jobs._index, []
+
+    async def noting_status(repo_full_name, *, full, progress):
+        statuses.append((await _repo_doc())["parse_status"])
+        await index(repo_full_name, full=full, progress=progress)
+
+    async def take_then_push(repo_full_name):
+        taken = await take_pending(repo_full_name)
+        if taken is None and next(late, False):
+            await jobs._record_pending(repo_full_name, False)
+        return taken
+
+    monkeypatch.setattr(jobs, "_take_pending", take_then_push)
+    monkeypatch.setattr(jobs, "_index", noting_status)
+    await jobs.run_index(REPO, full=True)
+
+    lock = await _lock()
+    assert record_index_calls == [True, False]
+    assert statuses == ["in_progress", "in_progress"]  # still running until the push has been indexed
+    assert (lock["started_at"], lock["sync_requested_at"]) == (None, None)
+    assert (await _repo_doc())["parse_status"] == "done"
+
+
+async def test_work_recorded_after_the_holder_left_is_run_by_whoever_recorded_it(record_index_calls, monkeypatch):
+    await _insert_repo(parse_status="in_progress", parse_started_at=utcnow())
+    await _hold_lock(utcnow())
+    record_pending = jobs._record_pending
+
+    async def holder_leaves_first(repo_full_name, full):
+        await jobs._release(repo_full_name, None, "done")
+        await record_pending(repo_full_name, full)
+
+    monkeypatch.setattr(jobs, "_record_pending", holder_leaves_first)
+    await jobs.run_index(REPO, full=True)
+
+    lock = await _lock()
+    assert record_index_calls == [True]
+    assert (lock["started_at"], lock["sync_requested_at"]) == (None, None)
+
+
 async def test_a_push_arriving_mid_index_is_drained_before_release(monkeypatch):
     await _insert_repo()
     calls: list[bool] = []
@@ -268,6 +311,27 @@ def record_pipeline_full_flag(monkeypatch, tmp_path):
     return calls
 
 
+async def test_a_full_index_that_failed_part_way_is_rebuilt_by_the_next_one(monkeypatch, tmp_path, graph_store):
+    fixtures = Path(__file__).parent.parent / "regression" / "fixtures" / "sample_repo_py"
+    shutil.copytree(fixtures, tmp_path / "repo")
+    _stub_checkout(monkeypatch, tmp_path / "repo")
+    await _insert_repo()
+    await jobs.run_index(REPO, full=True)
+    whole = await graph_store.node_ids(REPO)
+
+    async def fail(delta):
+        raise ConnectionError("graph database went away")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(graph_store, "apply", fail)
+        await jobs.run_index(REPO, full=True)
+    assert (await _repo_doc())["parse_status"] == "failed"
+    await jobs.run_index(REPO)  # the next push
+
+    assert (await _repo_doc())["parse_status"] == "done"
+    assert await graph_store.node_ids(REPO) == whole
+
+
 async def test_a_graph_from_an_older_builder_is_rebuilt_not_patched(record_pipeline_full_flag):
     """A builder change leaves nodes the new snapshot has no opinion about, so an
     incremental diff would keep the old shape forever. Only a rebuild is correct."""
@@ -287,6 +351,26 @@ async def test_a_graph_with_no_recorded_shape_is_rebuilt(record_pipeline_full_fl
     await _insert_repo()
     await jobs._index(REPO, full=False, progress=IndexProgress())
     assert record_pipeline_full_flag == [True]
+
+
+async def test_a_changed_alias_table_relinks_files_that_didnt_change(monkeypatch, tmp_path, graph_store):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "util.ts").write_text("export function helper() { return 1; }\n")
+    (tmp_path / "app.ts").write_text('import { helper } from "@/util";\nhelper();\n')
+    _stub_checkout(monkeypatch, tmp_path)
+    await _insert_repo()
+    await jobs.run_index(REPO, full=True)
+    imported = (f"{REPO}:app.ts", f"{REPO}:src/util.ts", "IMPORTS")
+    assert imported not in _edges(graph_store)
+
+    (tmp_path / "tsconfig.json").write_text('{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}')
+    await jobs.run_index(REPO)
+
+    assert imported in _edges(graph_store)
+
+
+def _edges(graph_store) -> set[tuple[str, str, str]]:
+    return {(edge["source"], edge["target"], edge["type"]) for edge in graph_store.edges.values()}
 
 
 @pytest.fixture

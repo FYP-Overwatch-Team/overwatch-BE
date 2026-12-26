@@ -84,10 +84,10 @@ async def child_ids(workspace_id: str, parent_id: str) -> list[str]:
     return [doc["_id"] async for doc in cursor]
 
 
-async def deepest(workspace_id: str, node_id: str) -> int:
-    """The most ancestors any live node under `node_id` has; 0 when there are none."""
+async def deepest(query: dict) -> int:
+    """The most ancestors any node `query` matches has; 0 when there are none."""
     pipeline = [
-        {"$match": _live(workspace_id, ancestor_ids=node_id)},
+        {"$match": query},
         {"$group": {"_id": None, "deepest": {"$max": {"$size": "$ancestor_ids"}}}},
     ]
     result = [doc async for doc in mongo.documents().aggregate(pipeline)]
@@ -173,14 +173,18 @@ async def mirrored_pages(workspace_id: str, node_id: str, source: str) -> list[d
     return [doc async for doc in mongo.documents().find(query, {"external_id": 1})]
 
 
-async def claim_push(now, stale_before) -> dict | None:
-    """The next page due to go back to its source, marked as on its way; a push stuck past `stale_before` is retried."""
+async def claim_push(now, stale_before, *, skip_workspaces: list[str]) -> dict | None:
+    """The next page due to go back to its source, marked as on its way; a push stuck past `stale_before` is retried.
+
+    Pages of `skip_workspaces` stay as they are."""
     for query in (
         {"push_state": DocPushState.PENDING, "push_due_at": {"$lte": now}},
         {"push_state": DocPushState.PUSHING, "push_started_at": {"$lt": stale_before}},
     ):
         doc = await mongo.documents().find_one_and_update(
-            query, {"$set": {"push_state": DocPushState.PUSHING, "push_started_at": now}}, return_document=ReturnDocument.AFTER,
+            {**query, "workspace_id": {"$nin": skip_workspaces}},
+            {"$set": {"push_state": DocPushState.PUSHING, "push_started_at": now}},
+            return_document=ReturnDocument.AFTER,
         )
         if doc:
             return doc

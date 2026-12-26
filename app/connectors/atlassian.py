@@ -6,7 +6,7 @@ the second asks for its scopes on top of the first's and replaces the shared tok
 
 import structlog
 
-from app.connectors.oauth import OAuthConfig, http
+from app.connectors.oauth import OAuthConfig, send
 from app.core.constants import CredentialGroup
 from app.core.exceptions import ExternalServiceError, NotFoundError
 from app.integrations.http_log import log_call
@@ -33,7 +33,10 @@ async def pick_site(access_token: str, known_site_id: str | None, product: str, 
 
     `product` appears in the product's scope names ("jira", "confluence"); a site listing no scopes is taken as offering it.
     """
-    resp = await http.get(ACCESSIBLE_RESOURCES_URL, headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"})
+    resp = await send(
+        OAUTH.provider, "GET", ACCESSIBLE_RESOURCES_URL,
+        headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+    )
     log_call(logger, "atlassian_api_call", "GET", "/oauth/token/accessible-resources", resp)
     if resp.status_code != 200:
         raise ExternalServiceError("failed to fetch accessible Atlassian resources")

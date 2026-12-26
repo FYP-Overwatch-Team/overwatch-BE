@@ -80,7 +80,10 @@ async def get(workspace_id: str, node_id: str) -> dict:
     return await _with_breadcrumbs(await _found(workspace_id, node_id))
 
 
-async def _rank_between(workspace_id: str, parent_id: str | None, before_id: str | None, after_id: str | None, node_id: str | None) -> float:
+async def _rank_between(
+    workspace_id: str, parent_id: str | None, before_id: str | None, after_id: str | None, node_id: str | None,
+    *, renumbered: bool = False,
+) -> float:
     """A rank between the siblings it was placed between; after the last one when none is given.
 
     With one neighbour, the other is whatever actually follows (or precedes) it, so a partly
@@ -96,9 +99,10 @@ async def _rank_between(workspace_id: str, parent_id: str | None, before_id: str
     elif before is None:
         before = await repository.adjacent_rank(workspace_id, parent_id, after, after=False, exclude_id=node_id)
     if before is not None and after is not None:
-        if after - before < MIN_RANK_GAP:
+        # `abs`: someone may have swapped the two since. Once at most: siblings moved to another folder stay as close as they were
+        if abs(after - before) < MIN_RANK_GAP and not renumbered:
             await repository.renumber(workspace_id, parent_id)
-            return await _rank_between(workspace_id, parent_id, before_id, after_id, node_id)
+            return await _rank_between(workspace_id, parent_id, before_id, after_id, node_id, renumbered=True)
         return (before + after) / 2
     return before + 1 if before is not None else after - 1
 
@@ -242,7 +246,7 @@ async def _move_children_out(workspace_id: str, node: dict, move_to: str | None)
         prefix = [*target["ancestor_ids"], move_to]
     old_prefix_len = len(node["ancestor_ids"]) + 1
     # every node keeps its depth below the moved child; the deepest must still fit
-    if await repository.deepest(workspace_id, node["_id"]) - old_prefix_len + len(prefix) >= MAX_DEPTH:
+    if await repository.deepest(_subtree(workspace_id, node["_id"])) - old_prefix_len + len(prefix) >= MAX_DEPTH:
         raise ConflictError(f"Documents nest at most {MAX_DEPTH} deep", error_code="max_depth")
     children = await repository.child_ids(workspace_id, node["_id"])
     last = await repository.adjacent_rank(workspace_id, move_to, None, after=False, exclude_id=None)
@@ -293,7 +297,7 @@ async def archived(workspace_id: str, offset: int, limit: int) -> tuple[list[dic
 
 
 async def restore(member: dict, node_id: str) -> dict:
-    """Bring an archive back where it was; to the top level when its folder is gone (or archived)."""
+    """Bring an archive back where it was; to the top level when its folder is gone (or archived), or now too deep to hold it."""
     workspace_id = member["workspace_id"]
     root = await repository.get_archived_root(workspace_id, node_id)
     if not root:
@@ -302,14 +306,19 @@ async def restore(member: dict, node_id: str) -> dict:
         # the next sync would archive it again: it comes back once it's restored at the source
         raise ConflictError("Restore it at its source; it comes back here on the next sync", error_code="restore_at_source")
     parent_id = root["parent_id"]
-    if parent_id and not await repository.get(workspace_id, parent_id, summary=True):
+    parent = await repository.get(workspace_id, parent_id, summary=True) if parent_id else None
+    # the folder may have moved, or gone, while this was archived: only live nodes follow a move
+    ancestors = [*parent["ancestor_ids"], parent_id] if parent else []
+    if ancestors != root["ancestor_ids"]:
         group = {"workspace_id": workspace_id, "archive_root_id": node_id}
-        await repository.rebase(group, len(root["ancestor_ids"]), [], MAX_DEPTH)
+        if await repository.deepest(group) - len(root["ancestor_ids"]) + len(ancestors) >= MAX_DEPTH:
+            parent, ancestors = None, []
+        await repository.rebase(group, len(root["ancestor_ids"]), ancestors, MAX_DEPTH)
+    if parent_id and not parent:
         last = await repository.adjacent_rank(workspace_id, None, None, after=False, exclude_id=None)
         await repository.place_children([node_id], None, 1.0 if last is None else last + 1)
-        parent_id = None
     await repository.restore(workspace_id, node_id)
-    if parent_id:
+    if parent:
         await repository.add_children(parent_id, 1)
     return await get(workspace_id, node_id)
 

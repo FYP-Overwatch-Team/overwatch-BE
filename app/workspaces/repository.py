@@ -4,6 +4,7 @@ A soft-deleted workspace keeps all its data but is invisible: every lookup here 
 """
 
 import uuid
+from collections.abc import Iterable
 from datetime import datetime
 
 from pymongo import ReturnDocument
@@ -47,6 +48,18 @@ async def create(name: str, created_by: str) -> dict:
 
 async def get(workspace_id: str) -> dict | None:
     return await mongo.workspaces().find_one({"_id": workspace_id, **LIVE})
+
+
+async def live_ids(workspace_ids: Iterable[str]) -> set[str]:
+    """Which of these workspaces aren't deleted. Background work skips the rest: deleting keeps their data."""
+    ids = list(workspace_ids)
+    if not ids:
+        return set()
+    return {doc["_id"] async for doc in mongo.workspaces().find({"_id": {"$in": ids}, **LIVE}, {"_id": 1})}
+
+
+async def deleted_ids() -> list[str]:
+    return await mongo.workspaces().distinct("_id", {"deleted_at": {"$ne": None}})
 
 
 async def rename(workspace_id: str, name: str) -> None:

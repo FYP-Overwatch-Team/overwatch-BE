@@ -29,6 +29,7 @@ from app.core.constants import DocPushState, DocumentKind
 from app.core.exceptions import AppError, ExternalServiceError
 from app.core.time import utcnow
 from app.documents import attachments, repository as documents
+from app.workspaces.repository import deleted_ids
 
 logger = structlog.get_logger("app.connectors.doc_sync")
 
@@ -305,10 +306,11 @@ async def archive_target(workspace_id: str, provider: str, target_key: str) -> N
 
 
 async def push_due() -> None:
-    """Send pages whose edits have settled back to their source."""
+    """Send pages whose edits have settled back to their source, except a deleted workspace's."""
+    deleted = await deleted_ids()
     for _ in range(PUSH_BATCH):
         now = utcnow()
-        doc = await documents.claim_push(now, now - STALE_PUSH)
+        doc = await documents.claim_push(now, now - STALE_PUSH, skip_workspaces=deleted)
         if doc is None:
             return
         try:

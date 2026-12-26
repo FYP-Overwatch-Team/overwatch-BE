@@ -69,7 +69,7 @@ class Suggestion(BaseModel):
 
 
 class OpenQuestion(BaseModel):
-    """A question S1 raises but doesn't settle; only the chat prompt asks for these."""
+    """A question S1 raises but doesn't settle; only the chat and meeting prompts ask for these."""
 
     question: str = Field(min_length=1, max_length=300)
     quote: str = Field(**QUOTE)
@@ -86,12 +86,13 @@ OnReply = Callable[[Reply, str], Awaitable[None]]
 async def suggest(
     member: dict, kind: EvidenceKind, ref_id: str, *,
     system: str = SYSTEM_INSTRUCTION, take_limit: Callable[[str, str], Awaitable[None]] = limits.take_suggestion,
-    on_reply: OnReply | None = None,
+    on_reply: OnReply | None = None, max_chars: int = ai.MAX_SOURCE_CHARS,
 ) -> list[dict]:
-    """Draft the decisions one board item, page or chat conversation states, as `proposed` decisions quoting it.
+    """Draft the decisions one board item, page, chat conversation or meeting states, as `proposed` decisions quoting it.
 
     `system` is the prompt for the kind of source (a chat reads differently from a ticket),
-    `take_limit` the daily limit the read counts against, and `on_reply` gets the whole reply.
+    `take_limit` the daily limit the read counts against, `on_reply` gets the whole reply, and
+    `max_chars` is how much of the source is read.
     """
     workspace_id = member["workspace_id"]
     source = (await service.sources(workspace_id, [(kind, ref_id)])).get((kind, ref_id))
@@ -100,7 +101,7 @@ async def suggest(
     key = {"workspace_id": workspace_id, "ref_id": ref_id}
     busy = ConflictError("Suggestions for this are already being drafted", error_code="suggest_in_progress")
     async with leases.lease(mongo.decision_scans(), key, LEASE, busy):
-        return await _suggest(member, kind, ref_id, source, system, take_limit, on_reply)
+        return await _suggest(member, kind, ref_id, source, system, take_limit, on_reply, max_chars)
 
 
 async def _related(workspace_id: str, user_id: str, ref: Ref, text: str) -> list[Ref]:
@@ -152,7 +153,7 @@ def _write_up(suggestion: Suggestion, titles: dict[str, str], quoted: set[str]) 
     return body, sorted(used, key=lambda sid: int(sid[1:]))
 
 
-async def _known(workspace_id: str, ref_ids: list[str]) -> set[tuple[str, str]]:
+async def known_quotes(workspace_id: str, ref_ids: list[str]) -> set[tuple[str, str]]:
     """Quotes (as `(ref_id, fingerprint)`) already recorded from these sources, or dismissed as not a decision."""
     known = {
         (scan["ref_id"], dismissed)
@@ -166,7 +167,7 @@ async def _known(workspace_id: str, ref_ids: list[str]) -> set[tuple[str, str]]:
 
 async def _suggest(
     member: dict, kind: EvidenceKind, ref_id: str, source: dict, system: str, take_limit: Callable[[str, str], Awaitable[None]],
-    on_reply: OnReply | None,
+    on_reply: OnReply | None, max_chars: int,
 ) -> list[dict]:
     workspace_id = member["workspace_id"]
     fingerprint = quotes.fingerprint(source["text"])
@@ -182,7 +183,7 @@ async def _suggest(
         f"S{n}": (ref, found[ref]) for n, ref in enumerate([r for r in related if r in found], 2)
     }
     prompt = "\n\n".join(
-        ai.fenced(src["text"], source_id=sid, limit=ai.MAX_SOURCE_CHARS if sid == "S1" else RELATED_CHARS)
+        ai.fenced(src["text"], source_id=sid, limit=max_chars if sid == "S1" else RELATED_CHARS)
         for sid, (_, src) in sources.items()
     )
     reply = await ai.ask_json(
@@ -192,7 +193,7 @@ async def _suggest(
     suggestions = reply.decisions[:MAX_SUGGESTIONS]
 
     # nothing already quoted from here, and nothing someone said isn't a decision
-    known = await _known(workspace_id, [ref[1] for ref, _ in sources.values()])
+    known = await known_quotes(workspace_id, [ref[1] for ref, _ in sources.values()])
     titles = {sid: src["title"] for sid, (_, src) in sources.items()}
     created = []
     for suggestion in suggestions:
@@ -249,12 +250,18 @@ async def dismiss_many(member: dict, decision_ids: list[str]) -> int:
 
 async def dismiss(member: dict, decision_id: str, *, remember: bool = True) -> None:
     """"Not a decision": the suggestion goes, and its quote isn't suggested from that source again.
-    One an AI tool recorded goes the same way, and that tool isn't let record it again, unless `remember` is off
+    So does an open question found in a meeting, until someone moves it. One an AI tool recorded goes the same way, and that tool isn't let record it again, unless `remember` is off
     (its recorder took it back to correct it)."""
     workspace_id = member["workspace_id"]
     decision = await mongo.decisions().find_one_and_delete({
         "_id": decision_id, "workspace_id": workspace_id,
-        "origin": {"$in": [DecisionOrigin.SUGGESTED, DecisionOrigin.AGENT]}, "status": DecisionStatus.PROPOSED,
+        "$or": [
+            {"origin": {"$in": [DecisionOrigin.SUGGESTED, DecisionOrigin.AGENT]}, "status": DecisionStatus.PROPOSED},
+            {
+                "origin": DecisionOrigin.SUGGESTED, "status": DecisionStatus.OPEN,
+                "evidence.0.kind": EvidenceKind.MEETING, "history.1": {"$exists": False},
+            },
+        ],
     })
     if decision is None:
         raise NotFoundError("no suggestion waiting to be reviewed", error_code="suggestion_not_found")

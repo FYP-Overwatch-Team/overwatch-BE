@@ -36,6 +36,7 @@ from app.embeddings import code as code_embeddings
 from app.github import checkout, repository, service as github_service
 from app.integrations import git_cli
 from app.integrations.github_app import InstallationGone, get_github_app
+from app.knowledge_graph import project_config
 from app.knowledge_graph.build import GRAPH_BUILD_VERSION
 from app.knowledge_graph.pipeline import IndexingPipeline
 from app.knowledge_graph.progress import IndexProgress
@@ -74,16 +75,19 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
     run_id = uuid4().hex
     if not await _claim(repo_full_name, run_id):
         await _record_pending(repo_full_name, full)
-        logger.info("index_deferred_lock_held", repo=repo_full_name)
-        return
+        # the holder may have finished in between, leaving nobody to run what was just recorded
+        if not await _claim(repo_full_name, run_id):
+            logger.info("index_deferred_lock_held", repo=repo_full_name)
+            return
+        full = await _take_pending(repo_full_name) or full
 
     progress = IndexProgress()
     stopped: dict[str, str] = {}
     work = asyncio.create_task(_run_claimed(repo_full_name, full, progress))
     watcher = asyncio.create_task(_watch(repo_full_name, run_id, progress, work, stopped))
-    was_cancelled = False
+    was_cancelled = drained = False
     try:
-        await work
+        drained = await work
     except asyncio.CancelledError:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
@@ -104,23 +108,24 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
         was_cancelled = await _release(repo_full_name, run_id, JobStatus.DONE)
     finally:
         watcher.cancel()
-    if was_cancelled:
+    if was_cancelled or drained:
         pending_full = await _take_pending(repo_full_name)
         if pending_full is not None:
-            logger.info("index_restarted_after_cancel", repo=repo_full_name, full=pending_full)
+            logger.info("index_restarted_for_queued_work", repo=repo_full_name, full=pending_full)
             await run_index(repo_full_name, full=pending_full)
 
 
-async def _run_claimed(repo_full_name: str, full: bool, progress: IndexProgress) -> None:
+async def _run_claimed(repo_full_name: str, full: bool, progress: IndexProgress) -> bool:
+    """Index, then the work queued meanwhile; False if more of it kept coming than one run takes on."""
     await _index(repo_full_name, full=full, progress=progress)
     for _ in range(MAX_FOLLOW_UP_SYNCS):
         pending_full = await _take_pending(repo_full_name)
         if pending_full is None:
-            break
+            return True
         logger.info("index_draining_pending", repo=repo_full_name, full=pending_full)
         await _index(repo_full_name, full=pending_full, progress=progress)
-    else:
-        logger.warning("index_followups_exhausted", repo=repo_full_name)
+    logger.warning("index_followups_exhausted", repo=repo_full_name)
+    return False
 
 
 async def _watch(
@@ -158,7 +163,16 @@ async def _index(repo_full_name: str, *, full: bool, progress: IndexProgress) ->
     repo = await repository.find_any(repo_full_name)
     if repo is None:
         return  # disconnected everywhere while queued
+    try:
+        await _index_connected(repo, full=full, progress=progress)
+    finally:
+        # disconnected everywhere while it ran: the purge has been, so what this run wrote goes too
+        if await repository.find_any(repo_full_name) is None:
+            await github_service.purge(repo_full_name)
 
+
+async def _index_connected(repo: dict, *, full: bool, progress: IndexProgress) -> None:
+    repo_full_name = repo["repo_full_name"]
     # a graph written by an older builder has a different shape that an incremental diff would keep
     if repo.get("graph_build_version") != GRAPH_BUILD_VERSION and not full:
         logger.info("graph_rebuild_forced", repo=repo_full_name, stored=repo.get("graph_build_version"))
@@ -177,13 +191,24 @@ async def _index(repo_full_name: str, *, full: bool, progress: IndexProgress) ->
     with progress.waiting_on(SlowService.GITHUB):
         workdir = await checkout.update(repo_full_name, token)
     version = await git_cli.current_commit(workdir)
+    # a diff compares two graphs linked with today's settings, so files that only link differently would keep
+    # their old edges; a graph indexed before this was recorded is left until its settings next change
+    config = await asyncio.to_thread(project_config.fingerprint, workdir)
+    if repo.get("graph_config", config) != config and not full:
+        logger.info("graph_rebuild_forced", repo=repo_full_name, reason="project_config_changed")
+        full = True
 
+    if full:
+        # stopped part way through writing, the graph is part new, part old, and the stored facts still
+        # describe the old one, so the next index must rebuild rather than diff against them
+        await repository.update_all(repo_full_name, {"graph_build_version": None})
     pipeline = IndexingPipeline(get_facts_store(), get_knowledge_graph_store())
     result = await pipeline.index(repo_full_name, workdir, version, full=full, progress=progress)
 
     await repository.update_all(repo_full_name, {
         "graph_version": result.version,
         "graph_build_version": result.build_version,
+        "graph_config": config,
         "graph_stats": result.as_stats_document(),
         "graph_incomplete": False,
         "indexed_at": utcnow(),
@@ -396,7 +421,7 @@ async def resync_all_targets() -> None:
         async with limit:
             await run_connector_sync(target["workspace_id"], target["provider"], target["key"])
 
-    await asyncio.gather(*[one(target) async for target in connectors.all_targets()], return_exceptions=True)
+    await asyncio.gather(*[one(target) for target in await connectors.all_targets()], return_exceptions=True)
 
 
 async def resync_tracker_targets() -> None:
@@ -408,7 +433,7 @@ async def resync_tracker_targets() -> None:
             async with limit:
                 await sync.run_work_item_sync(target["workspace_id"], target["provider"], target["key"])
 
-    await asyncio.gather(*[one(target) async for target in connectors.all_targets()], return_exceptions=True)
+    await asyncio.gather(*[one(target) for target in await connectors.all_targets()], return_exceptions=True)
 
 
 async def resync_doc_targets() -> None:
@@ -420,7 +445,7 @@ async def resync_doc_targets() -> None:
             async with limit:
                 await doc_sync.run_document_sync(target["workspace_id"], target["provider"], target["key"])
 
-    await asyncio.gather(*[one(target) async for target in connectors.all_targets()], return_exceptions=True)
+    await asyncio.gather(*[one(target) for target in await connectors.all_targets()], return_exceptions=True)
 
 
 async def push_documents() -> None:

@@ -49,10 +49,11 @@ def _page_text(doc: dict) -> str:
 
 
 async def sources(workspace_id: str, refs: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
-    """The board items and live docs pages behind `(kind, ref_id)` pairs, with their text, by pair."""
+    """The board items, live docs pages, chat conversations and meetings behind `(kind, ref_id)` pairs, with their text, by pair."""
     item_ids = [ref_id for kind, ref_id in refs if kind == EvidenceKind.WORK_ITEM]
     page_ids = [ref_id for kind, ref_id in refs if kind == EvidenceKind.DOCUMENT]
     thread_ids = [ref_id for kind, ref_id in refs if kind == EvidenceKind.CHAT_THREAD]
+    meeting_ids = [ref_id for kind, ref_id in refs if kind == EvidenceKind.MEETING]
     found = {}
     if item_ids:
         async for item in mongo.work_items().find({"workspace_id": workspace_id, "_id": {"$in": item_ids}}):
@@ -72,6 +73,12 @@ async def sources(workspace_id: str, refs: list[tuple[str, str]]) -> dict[tuple[
             found[(EvidenceKind.CHAT_THREAD, thread["_id"])] = {
                 "title": thread["title"], "external_url": thread.get("external_url"), "text": thread["text"],
                 "source": thread["provider"], "target_key": thread["channel"],
+            }
+    if meeting_ids:
+        async for meeting in mongo.meetings().find({"workspace_id": workspace_id, "_id": {"$in": meeting_ids}}):
+            found[(EvidenceKind.MEETING, meeting["_id"])] = {
+                "title": meeting["title"], "external_url": meeting.get("external_url"), "text": meeting["text"],
+                "source": meeting["source"], "target_key": None,
             }
     return found
 

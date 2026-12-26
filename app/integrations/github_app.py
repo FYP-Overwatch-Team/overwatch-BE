@@ -32,6 +32,10 @@ class GitHubAuthExpired(UnauthorizedError):
     error_code = "github_needs_reauth"
 
 
+class TokenRequestRejected(ExternalServiceError):
+    """GitHub answered a token request with a refusal, as opposed to not answering it properly."""
+
+
 class InstallationGone(AppError):
     """The App was uninstalled (or lost access), so the repo can no longer be read."""
 
@@ -70,10 +74,13 @@ class GitHubApp:
         })
 
     async def refresh_user_token(self, refresh_token: str) -> dict:
-        """GitHub rotates the refresh token on every use; store both returned tokens."""
+        """GitHub rotates the refresh token on every use; store both returned tokens.
+
+        Only a refusal means signing in again: an outage leaves the stored token good for the next try.
+        """
         try:
             return await self._token_request({"grant_type": "refresh_token", "refresh_token": refresh_token})
-        except ExternalServiceError as exc:
+        except TokenRequestRejected as exc:
             raise GitHubAuthExpired("GitHub refresh token rejected") from exc
 
     async def get_user(self, user_token: str) -> dict:
@@ -148,10 +155,12 @@ class GitHubApp:
             data={"client_id": settings.github_app_client_id, "client_secret": settings.github_app_client_secret, **data},
             headers={"Accept": "application/json"},
         )
+        if resp.status_code == 429 or resp.is_server_error:
+            raise ExternalServiceError(f"GitHub token request failed with {resp.status_code}")
         body = resp.json() if resp.status_code == 200 else {}
-        # failures come back as 200 with an "error" field
+        # refusals come back as 200 with an "error" field
         if "access_token" not in body:
-            raise ExternalServiceError(f"GitHub token request rejected: {body.get('error', resp.status_code)}")
+            raise TokenRequestRejected(f"GitHub token request rejected: {body.get('error', resp.status_code)}")
         return body
 
     async def _send(self, method: str, url: str, **kwargs) -> httpx.Response:

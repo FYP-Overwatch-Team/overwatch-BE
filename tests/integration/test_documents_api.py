@@ -58,6 +58,23 @@ async def test_ranks_are_spread_out_again_when_midpoints_run_out(client):
     assert await titles(client, headers) == ["A", "Mid", "B"]
 
 
+async def test_placing_a_node_by_an_order_that_has_since_changed(client):
+    headers = auth_headers(await login(client))
+    a = await create(client, headers, title="A")
+    b = await create(client, headers, title="B")
+    folder = await create(client, headers, kind="folder", title="Folder")
+    elsewhere = [await create(client, headers, title=title, parent_id=folder["id"]) for title in ("X", "Y")]
+    for index, node in enumerate(elsewhere):
+        await mongo.documents().update_one({"_id": node["id"]}, {"$set": {"rank": 1 + index * 1e-9}})
+
+    # the two were swapped in another tab
+    await create(client, headers, title="Mid", before_id=b["id"], after_id=a["id"])
+    assert await titles(client, headers) == ["A", "Mid", "B", "Folder"]
+    # both were moved to a folder, where spreading out this one can't separate them
+    await create(client, headers, title="Late", before_id=elsewhere[0]["id"], after_id=elsewhere[1]["id"])
+    assert "Late" in await titles(client, headers)
+
+
 async def test_a_stale_save_is_refused_and_changes_nothing(client):
     headers = auth_headers(await login(client))
     page = await create(client, headers, title="Plan")
@@ -191,6 +208,43 @@ async def test_moving_into_the_archived_folder_or_too_deep_is_refused(client):
 
     assert [r.json()["meta"]["error_code"] for r in (into_self, into_inner, too_deep)] == ["move_into_archived", "move_into_archived", "max_depth"]
     assert await crumbs(client, headers, inner["id"]) == ["F"]
+
+
+async def test_a_restored_archive_follows_a_folder_that_moved_meanwhile(client):
+    headers = auth_headers(await login(client))
+    top = await create(client, headers, kind="folder", title="Top")
+    folder = await create(client, headers, kind="folder", title="Folder", parent_id=top["id"])
+    child = await create(client, headers, kind="folder", title="Child", parent_id=folder["id"])
+    page = await create(client, headers, title="Page", parent_id=child["id"])
+    await archive(client, headers, child["id"])
+    await archive(client, headers, top["id"], children="move", move_to=None)
+
+    restored = (await client.post(f"/documents/{child['id']}/restore", headers=headers)).json()["data"]
+
+    assert [c["title"] for c in restored["breadcrumbs"]] == ["Folder"]
+    assert await crumbs(client, headers, page["id"]) == ["Folder", "Child"]
+    # archiving the folder takes what's inside with it, found by where it now sits
+    await archive(client, headers, folder["id"])
+    assert (await client.get(f"/documents/{page['id']}", headers=headers)).status_code == 404
+
+
+async def test_a_restored_archive_that_no_longer_fits_its_folder_returns_to_the_top_level(client):
+    headers = auth_headers(await login(client))
+    top = await create(client, headers, kind="folder", title="Top")
+    folder = await create(client, headers, kind="folder", title="Folder", parent_id=top["id"])
+    child = await create(client, headers, kind="folder", title="Child", parent_id=folder["id"])
+    page = await create(client, headers, title="Page", parent_id=child["id"])
+    chain = None
+    for depth in range(9):
+        chain = (await create(client, headers, kind="folder", title=f"L{depth}", parent_id=chain))["id"]
+    await archive(client, headers, child["id"])
+    # Folder now sits 10 deep, so Child would be 11 and the page under it 12
+    await archive(client, headers, top["id"], children="move", move_to=chain)
+
+    restored = (await client.post(f"/documents/{child['id']}/restore", headers=headers)).json()["data"]
+
+    assert (restored["parent_id"], restored["breadcrumbs"]) == (None, [])
+    assert await crumbs(client, headers, page["id"]) == ["Child"]
 
 
 async def test_a_restored_archive_whose_folder_is_gone_returns_to_the_top_level(client):

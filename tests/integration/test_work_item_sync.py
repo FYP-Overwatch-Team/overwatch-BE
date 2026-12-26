@@ -140,8 +140,13 @@ async def test_sync_lock_prevents_overlap(jira_connected):
     assert await mongo.work_items().count_documents({}) == 0
 
 
-async def test_resync_all_covers_every_target(jira_connected):
+async def test_resync_all_covers_every_target_of_live_workspaces(jira_connected):
     await connect_jira("user-2", key="OTHER")
+    # deleting a workspace keeps its connections and targets
+    await connect_jira("deleted", key="GONE")
+    await mongo.workspaces().insert_many([
+        {"_id": WS, "deleted_at": None}, {"_id": "user-2", "deleted_at": None}, {"_id": "deleted", "deleted_at": utcnow()},
+    ])
     with respx.mock as router:
         router.get(SEARCH_URL).mock(return_value=search_response([]))
         await jobs.resync_all_targets()

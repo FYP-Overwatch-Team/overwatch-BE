@@ -2,11 +2,11 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import respx
-from httpx import Response
+from httpx import ConnectError, Response
 
 from app.db import mongo, oauth_tokens
 from tests.integration.test_auth_flow import auth_headers, login
-from tests.integration.test_jira_onboarding import mock_atlassian
+from tests.integration.test_jira_onboarding import RESOURCES_URL, TOKEN_URL, mock_atlassian
 from tests.integration.test_workspaces import in_workspace, join, team, user
 
 ASSIGNABLE = "https://api.atlassian.com/ex/jira/cloud-1/rest/api/3/user/assignable/search"
@@ -109,6 +109,29 @@ async def test_assignees_come_from_jira(client):
     assert resp.json()["data"] == [{"id": "acc-1", "name": "Sam Lee", "avatar_url": "https://a/24.png"}]
 
 
+async def test_a_provider_that_cant_be_reached_is_a_502(client):
+    headers = auth_headers(await login(client))
+    await authorize(client, headers)
+    await client.post("/connections/jira/targets", json={"key": "OVR", "name": "Overwatch"}, headers=headers)
+    with respx.mock as router:
+        router.get(ASSIGNABLE).mock(side_effect=ConnectError("down"))
+        resp = await client.get("/connections/jira/targets/OVR/assignees", headers=headers)
+    assert resp.status_code == 502
+    assert resp.json()["meta"]["error_code"] == "external_service_error"
+
+
+@pytest.mark.parametrize("url", [TOKEN_URL, RESOURCES_URL])
+async def test_a_connect_that_loses_the_provider_lands_back_with_an_error(client, url):
+    headers = auth_headers(await login(client))
+    start = await client.post("/connections/jira/authorize", headers=headers)
+    state = parse_qs(urlparse(start.json()["data"]["authorization_url"]).query)["state"][0]
+    with respx.mock as router:
+        router.route(url=url).mock(side_effect=ConnectError("down"))  # the first match answers
+        mock_atlassian(router)
+        callback = await client.get(f"/jira/callback?code=fake&state={state}")
+    assert callback.status_code == 307 and callback.headers["location"].endswith("?jira=error")
+
+
 async def test_a_token_response_with_scopes_records_what_was_granted(client):
     headers = auth_headers(await login(client))
     start = await client.post("/connections/jira/authorize", headers=headers)
@@ -190,10 +213,10 @@ async def test_disconnecting_one_product_keeps_the_shared_token_for_the_other(cl
     assert (await oauth_tokens.get(ws, "atlassian"))["status"] == "disconnected"
 
 
-async def test_a_state_naming_another_apps_product_is_rejected(client):
+@pytest.mark.parametrize("forge", [lambda state: state.replace(".jira.", ".github."), lambda state: f"{state}é"])
+async def test_a_state_that_isnt_the_one_issued_is_rejected(client, forge):
     headers = auth_headers(await login(client))
     start = await client.post("/connections/jira/authorize", headers=headers)
     state = parse_qs(urlparse(start.json()["data"]["authorization_url"]).query)["state"][0]
-    forged = state.replace(".jira.", ".github.")
-    callback = await client.get(f"/jira/callback?code=fake&state={forged}")
+    callback = await client.get("/jira/callback", params={"code": "fake", "state": forge(state)})
     assert "jira=error" in callback.headers["location"]

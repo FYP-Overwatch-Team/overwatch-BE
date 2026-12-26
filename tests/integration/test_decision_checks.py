@@ -166,6 +166,19 @@ async def test_the_background_pass_checks_workspaces_that_are_due_and_on(client,
     assert (recorded["workspace_id"], recorded["user_id"], recorded["feature"]) == (due["X-Workspace-Id"], "system", "decision_check")
 
 
+async def test_the_background_pass_skips_deleted_workspaces(client, fake_llm):
+    headers = await signed_in(client)
+    prd = await page(client, headers)
+    await accepted(client, headers, prd, "Guests can't export reports.")
+    await edit(prd["id"], CHANGED)
+    await mongo.workspaces().update_one({"_id": headers["X-Workspace-Id"]}, {"$set": {"deleted_at": utcnow()}})
+    fake_llm.stream_response = reply()
+
+    await checks.run_due()
+
+    assert fake_llm.calls == []
+
+
 async def test_one_check_runs_per_workspace_at_a_time(client, fake_llm):
     headers = await signed_in(client)
     prd = await page(client, headers)

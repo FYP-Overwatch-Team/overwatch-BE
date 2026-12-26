@@ -13,6 +13,7 @@ files are size-capped, `extends` chains are depth-capped, and every referenced
 path must resolve inside the checkout.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -93,6 +94,11 @@ def load(root: Path) -> ProjectConfig:
         workspace_packages=packages,
         ts_scopes=scopes,
     )
+
+
+def fingerprint(root: Path) -> str:
+    """Changes whenever imports may resolve differently, though no source file did."""
+    return hashlib.sha256(repr(load(root)).encode()).hexdigest()
 
 
 # --------------------------------------------------------------------------
@@ -278,7 +284,7 @@ def _read_jsonc(path: Path) -> dict | None:
     cleaned = _TRAILING_COMMA_RE.sub(r"\1", _strip_comments(text))
     try:
         data = json.loads(cleaned)
-    except ValueError:
+    except (ValueError, RecursionError):  # unparsable, or nested deeper than the parser goes
         logger.info("config_unparsable", path=str(path))
         return None
     return data if isinstance(data, dict) else None
@@ -345,15 +351,24 @@ def _declared_package_dirs(pyproject: Path) -> list[str]:
         if pyproject.stat().st_size > MAX_CONFIG_BYTES:
             return []
         data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
 
-    tool = data.get("tool", {})
     found: list[str] = []
-    where = tool.get("setuptools", {}).get("packages", {}).get("find", {}).get("where")
+    # `packages` is as often a plain list of names, which says nothing about where they are
+    where = _table_at(data, "tool", "setuptools", "packages", "find").get("where")
     if isinstance(where, list):
         found += [w.strip("./") for w in where if isinstance(w, str)]
-    for package in tool.get("poetry", {}).get("packages", []) or []:
+    packages = _table_at(data, "tool", "poetry").get("packages")
+    for package in packages if isinstance(packages, list) else []:
         if isinstance(package, dict) and isinstance(package.get("from"), str):
             found.append(package["from"].strip("./"))
     return [directory for directory in found if directory and ".." not in directory]
+
+
+def _table_at(data: dict, *keys: str) -> dict:
+    """The nested table under `keys`, or an empty one when any step is missing or isn't a table."""
+    for key in keys:
+        value = data.get(key)
+        data = value if isinstance(value, dict) else {}
+    return data

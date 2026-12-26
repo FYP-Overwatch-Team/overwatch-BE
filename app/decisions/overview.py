@@ -25,9 +25,14 @@ def _link_text(text: str) -> str:
 def _source_href(evidence: dict) -> str:
     if evidence["kind"] == EvidenceKind.DOCUMENT:
         return document_href(evidence["ref_id"])
-    if evidence["kind"] == EvidenceKind.CHAT_THREAD:
+    if evidence["kind"] in (EvidenceKind.CHAT_THREAD, EvidenceKind.MEETING):
         return evidence.get("external_url") or ""
     return work_item_href(evidence.get("board_id"), evidence.get("item_key"))
+
+
+def _source_link(evidence: dict) -> str:
+    title, href = _link_text(evidence["title"]), _source_href(evidence)
+    return f"[{title}]({href})" if href else title
 
 
 def markdown(decisions: list[dict], day: str) -> str:
@@ -46,7 +51,7 @@ def markdown(decisions: list[dict], day: str) -> str:
         for decision in by_area[area]:
             line = f"- **[{_link_text(decision['title'])}]({decision_href(decision['_id'])})**: {decision['statement']}"
             sources = [
-                f"[{_link_text(e['title'])}]({_source_href(e)})"
+                _source_link(e)
                 for e in decision["evidence"] if e["stance"] == EvidenceStance.SUPPORTS
             ]
             if sources:

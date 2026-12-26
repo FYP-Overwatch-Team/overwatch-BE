@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import respx
-from httpx import Response
+from httpx import ConnectError, Response
 
 from app.core.config import get_settings
 from app.db import mongo, oauth_tokens
@@ -195,3 +195,14 @@ async def test_a_failed_install_logs_why(client, slack_app, capsys):
     assert failure["reason"] == "slack token exchange failed: invalid_code"
     assert mismatched.headers["location"].endswith("/settings/integrations?slack=error")
     assert (mismatch["provider"], mismatch["has_cookie"]) == ("slack", False)
+
+
+async def test_disconnecting_forgets_the_token_when_slack_cant_be_reached(client, slack_app):
+    headers = auth_headers(await login(client))
+    await connect(client, headers)
+    with respx.mock as router:
+        revoke = router.route(host="slack.com").mock(side_effect=ConnectError("down"))
+        resp = await client.delete("/connections/slack", headers=headers)
+    assert revoke.called and resp.status_code == 200
+    stored = await oauth_tokens.get(headers["X-Workspace-Id"], "slack")
+    assert not (stored or {}).get("access_token_encrypted")

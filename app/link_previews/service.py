@@ -43,11 +43,17 @@ class LinkNotAllowed(AppError):
 
 
 def normalise(url: str) -> str:
-    url = urldefrag(url.strip())[0]
-    parts = urlsplit(url)
+    try:
+        url = urldefrag(url.strip())[0]
+        parts = urlsplit(url)
+        port = parts.port
+        httpx.URL(url)  # what will fetch it must accept it too
+    except (ValueError, httpx.InvalidURL) as exc:
+        # a port out of range, an unclosed [ in the host, a control character
+        raise LinkNotAllowed("only web links can be previewed") from exc
     if len(url) > MAX_URL or parts.scheme not in ("http", "https") or not parts.hostname:
         raise LinkNotAllowed("only web links can be previewed")
-    if parts.port not in (None, 80, 443):
+    if port not in (None, 80, 443):
         raise LinkNotAllowed("only web links can be previewed")
     return url
 

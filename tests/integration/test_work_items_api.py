@@ -153,6 +153,12 @@ async def test_moving_places_a_card_between_its_neighbours(client):
     await move(d, before=c, after=b)
     assert await keys(client, headers, "?status_category=todo") == [c["key"], d["key"], b["key"]]
 
+    # both neighbours have left for another column since: renumbering this one can't separate them
+    await mongo.work_items().update_one({"_id": c["id"]}, {"$set": {"rank": 1.0}})
+    await mongo.work_items().update_one({"_id": b["id"]}, {"$set": {"rank": 1.0 + 1e-9}})
+    await move(d, "done", before=c, after=b)
+    assert d["key"] in await keys(client, headers, "?status_category=done")
+
 
 async def test_any_member_can_change_and_delete_items(client):
     alice, bob = await user(client, "alice"), await user(client, "bob")

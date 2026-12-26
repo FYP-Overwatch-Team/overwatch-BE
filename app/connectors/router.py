@@ -1,5 +1,3 @@
-import secrets
-
 import structlog
 from fastapi import BackgroundTasks, Depends, Request, Response
 from fastapi.responses import RedirectResponse
@@ -20,6 +18,7 @@ from app.core.constants import ConnectorCategory, Role
 from app.core.cookies import cookie_samesite, cookie_secure
 from app.core.exceptions import AppError
 from app.core.responses import api_router
+from app.core.security import same_secret
 from app.workers import jobs
 
 router = api_router(prefix="/connections", tags=["connections"])
@@ -53,7 +52,7 @@ async def oauth_callback(credential: str, request: Request, state: str, code: st
     products = [p for p, c in registry.CONNECTORS.items() if c.credential == credential]
     if provider not in products:
         provider, expected_state = products[0], None
-    if not expected_state or not secrets.compare_digest(state, expected_state):
+    if not expected_state or not same_secret(state, expected_state):
         # the state cookie didn't come back (cookie policy, another browser, or a stale tab) or doesn't match
         logger.warning("oauth_callback_state_mismatch", provider=provider, has_cookie=bool(expected_state))
         outcome = "error"
