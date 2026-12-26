@@ -147,6 +147,49 @@ async def test_every_workspace_with_the_repo_sees_the_index_result(record_index_
     assert [doc["parse_status"] async for doc in mongo.repos().find({"repo_full_name": REPO})] == ["done", "done"]
 
 
+async def test_a_push_arriving_as_the_index_finishes_is_still_run(record_index_calls, monkeypatch):
+    """Recorded after the holder last looked for work, but before it gives up the lock."""
+    await _insert_repo()
+    take_pending, late, index, statuses = jobs._take_pending, iter([True]), jobs._index, []
+
+    async def noting_status(repo_full_name, *, full):
+        statuses.append((await _repo_doc())["parse_status"])
+        await index(repo_full_name, full=full)
+
+    async def take_then_push(repo_full_name):
+        taken = await take_pending(repo_full_name)
+        if taken is None and next(late, False):
+            await jobs._record_pending(repo_full_name, False)
+        return taken
+
+    monkeypatch.setattr(jobs, "_take_pending", take_then_push)
+    monkeypatch.setattr(jobs, "_index", noting_status)
+    await jobs.run_index(REPO, full=True)
+
+    lock = await _lock()
+    assert record_index_calls == [True, False]
+    assert statuses == ["in_progress", "in_progress"]  # still running until the push has been indexed
+    assert (lock["started_at"], lock["sync_requested_at"]) == (None, None)
+    assert (await _repo_doc())["parse_status"] == "done"
+
+
+async def test_work_recorded_after_the_holder_left_is_run_by_whoever_recorded_it(record_index_calls, monkeypatch):
+    await _insert_repo(parse_status="in_progress", parse_started_at=utcnow())
+    await _hold_lock(utcnow())
+    record_pending = jobs._record_pending
+
+    async def holder_leaves_first(repo_full_name, full):
+        await jobs._release(repo_full_name, "done")
+        await record_pending(repo_full_name, full)
+
+    monkeypatch.setattr(jobs, "_record_pending", holder_leaves_first)
+    await jobs.run_index(REPO, full=True)
+
+    lock = await _lock()
+    assert record_index_calls == [True]
+    assert (lock["started_at"], lock["sync_requested_at"]) == (None, None)
+
+
 async def test_a_push_arriving_mid_index_is_drained_before_release(monkeypatch):
     await _insert_repo()
     calls: list[bool] = []

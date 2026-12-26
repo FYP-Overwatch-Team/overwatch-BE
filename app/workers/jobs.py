@@ -46,15 +46,20 @@ async def run_index(repo_full_name: str, *, full: bool = False) -> None:
     """
     if not await _claim(repo_full_name):
         await _record_pending(repo_full_name, full)
-        logger.info("index_deferred_lock_held", repo=repo_full_name)
-        return
+        # the holder may have finished in between, leaving nobody to run what was just recorded
+        if not await _claim(repo_full_name):
+            logger.info("index_deferred_lock_held", repo=repo_full_name)
+            return
+        full = await _take_pending(repo_full_name) or full
 
     try:
         await _index(repo_full_name, full=full)
         for _ in range(MAX_FOLLOW_UP_SYNCS):
             pending_full = await _take_pending(repo_full_name)
             if pending_full is None:
-                break
+                if await _release(repo_full_name, JobStatus.DONE, only_if_drained=True):
+                    return
+                continue  # recorded since: the next turn takes it
             logger.info("index_draining_pending", repo=repo_full_name, full=pending_full)
             await _index(repo_full_name, full=pending_full)
         else:
@@ -135,11 +140,18 @@ async def _claim(repo_full_name: str) -> bool:
     return True
 
 
-async def _release(repo_full_name: str, status: str, error: str | None = None) -> None:
+async def _release(repo_full_name: str, status: str, error: str | None = None, *, only_if_drained: bool = False) -> bool:
+    """Record how the run went and give up the lock; with `only_if_drained`, False (still holding it) when work is queued."""
     await repository.update_all(repo_full_name, {
         "parse_status": status, "parse_error": error, "parse_started_at": None,
     })
-    await mongo.index_locks().update_one({"_id": repo_full_name}, {"$set": {"started_at": None}})
+    drained = {"sync_requested_at": None} if only_if_drained else {}
+    released = await mongo.index_locks().update_one({"_id": repo_full_name, **drained}, {"$set": {"started_at": None}})
+    if released.matched_count == 1:
+        return True
+    # still running, for the work queued meanwhile
+    await repository.update_all(repo_full_name, {"parse_status": JobStatus.IN_PROGRESS, "parse_started_at": utcnow()})
+    return False
 
 
 async def _record_pending(repo_full_name: str, full: bool) -> None:
